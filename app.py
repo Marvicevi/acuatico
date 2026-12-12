@@ -1206,61 +1206,6 @@ def mostrar_dashboard():
             else:
                 nadadores_del_grupo = roster[roster['grupo'] == grupo_seleccionado]
 
-        st.subheader("Asistencia del mes")
-        st.caption("El porcentaje usa solo los días en que se guardó la lista de ese nadador. Completa y parcial cuentan como asistencia. Un día sin toma no entra en la cuenta.")
-        hoy_asist = datetime.now()
-        col_mes, col_anio = st.columns(2)
-        with col_mes:
-            mes_asist = st.selectbox(
-                "Mes",
-                list(range(1, 13)),
-                index=hoy_asist.month - 1,
-                format_func=lambda m: MESES[m - 1],
-                key="dash_asist_mes",
-            )
-        with col_anio:
-            anio_asist = st.selectbox(
-                "Año",
-                [hoy_asist.year, hoy_asist.year - 1],
-                key="dash_asist_anio",
-            )
-        inicio_asist = date(anio_asist, mes_asist, 1)
-        fin_asist = date(anio_asist + 1, 1, 1) if mes_asist == 12 else date(anio_asist, mes_asist + 1, 1)
-        marcas_mes = leer_asistencias_entre(inicio_asist, fin_asist)
-        resumen_asist, detalle_asist = resumen_asistencia_mes(marcas_mes, nadadores_del_grupo)
-        con_toma = resumen_asist[resumen_asist["Tomas"] > 0] if not resumen_asist.empty else resumen_asist
-        dias_lista = int(detalle_asist["Fecha"].nunique()) if not detalle_asist.empty else 0
-        promedio_asist = round(float(con_toma["Asistencia %"].mean()), 1) if not con_toma.empty else None
-        m1, m2, m3 = st.columns(3)
-        m1.metric(
-            "Días con lista del grupo" if grupo_seleccionado not in (None, "", "Todos") else "Días con alguna lista",
-            dias_lista,
-        )
-        m2.metric("Nadadores en una lista", int(len(con_toma)))
-        m3.metric(
-            "Asistencia media",
-            "—" if promedio_asist is None else f"{promedio_asist:.1f} %".replace(".", ","),
-        )
-        if resumen_asist.empty:
-            st.info("No hay nadadores activos en este grupo.")
-        else:
-            if con_toma.empty:
-                st.info(f"En {MESES[mes_asist - 1]} {anio_asist} no hay una lista guardada para este grupo.")
-            vista_asist = resumen_asist.copy()
-            vista_asist["Asistencia %"] = vista_asist["Asistencia %"].map(
-                lambda v: "" if v is None or pd.isna(v) else f"{float(v):.1f} %".replace(".", ",")
-            )
-            st.dataframe(vista_asist, use_container_width=True, hide_index=True)
-            grupo_archivo = _texto_limpio(grupo_seleccionado) or "club"
-            st.download_button(
-                "Descargar mes en Excel",
-                data=excel_asistencia_mes(resumen_asist, detalle_asist),
-                file_name=f"Asistencia_{MESES[mes_asist - 1]}_{anio_asist}_{grupo_archivo}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="descargar_asistencia_mes",
-            )
-
-        st.markdown("---")
         st.subheader("Resumen de Marcas del Grupo")
         resumen_data = []
         for _, nad in nadadores_del_grupo.iterrows():
@@ -1546,8 +1491,8 @@ def mostrar_dashboard():
         st.error("Rol no reconocido o cuenta pendiente.")
 
 def mostrar_asistencia():
-    """Muestra la página de Asistencia. Master y entrenador editan; la directiva solo ve."""
-    st.header("Registro de Asistencia 🗓️")
+    """Muestra el resumen del mes y, debajo, el registro de la clase."""
+    st.header("Asistencia 🗓️")
 
     rol = st.session_state.user_role
     if rol not in ['Entrenador', 'Directiva', 'Master']:
@@ -1571,9 +1516,74 @@ def mostrar_asistencia():
         grupo_seleccionado = ""
         fecha_seleccionada = datetime.today()
     else:
+        st.subheader("Resumen del mes")
+        st.caption("El porcentaje usa solo los días en que se guardó la lista de ese nadador. Completa y parcial cuentan como asistencia. Un día sin toma no entra en la cuenta.")
+        hoy_asist = datetime.now()
+        col_mes, col_anio, col_grupo_mes = st.columns(3)
+        with col_mes:
+            mes_asist = st.selectbox(
+                "Mes",
+                list(range(1, 13)),
+                index=hoy_asist.month - 1,
+                format_func=lambda m: MESES[m - 1],
+                key="asist_resumen_mes",
+            )
+        with col_anio:
+            anio_asist = st.selectbox(
+                "Año",
+                [hoy_asist.year, hoy_asist.year - 1],
+                key="asist_resumen_anio",
+            )
+        with col_grupo_mes:
+            grupo_resumen = st.selectbox(
+                "Grupo del resumen",
+                ["Todos"] + grupos_asignados,
+                key="asist_resumen_grupo",
+            )
+        if grupo_resumen == "Todos":
+            nadadores_resumen = roster[roster["grupo"].isin(grupos_asignados)]
+        else:
+            nadadores_resumen = roster[roster["grupo"] == grupo_resumen]
+        inicio_asist = date(anio_asist, mes_asist, 1)
+        fin_asist = date(anio_asist + 1, 1, 1) if mes_asist == 12 else date(anio_asist, mes_asist + 1, 1)
+        marcas_mes = leer_asistencias_entre(inicio_asist, fin_asist)
+        resumen_asist, detalle_asist = resumen_asistencia_mes(marcas_mes, nadadores_resumen)
+        con_toma = resumen_asist[resumen_asist["Tomas"] > 0] if not resumen_asist.empty else resumen_asist
+        dias_lista = int(detalle_asist["Fecha"].nunique()) if not detalle_asist.empty else 0
+        promedio_asist = round(float(con_toma["Asistencia %"].mean()), 1) if not con_toma.empty else None
+        m1, m2, m3 = st.columns(3)
+        m1.metric(
+            "Días con lista del grupo" if grupo_resumen != "Todos" else "Días con alguna lista",
+            dias_lista,
+        )
+        m2.metric("Nadadores en una lista", int(len(con_toma)))
+        m3.metric(
+            "Asistencia media",
+            "—" if promedio_asist is None else f"{promedio_asist:.1f} %".replace(".", ","),
+        )
+        if resumen_asist.empty:
+            st.info("No hay nadadores activos en este grupo.")
+        else:
+            if con_toma.empty:
+                st.info(f"En {MESES[mes_asist - 1]} {anio_asist} no hay una lista guardada para este grupo.")
+            vista_asist = resumen_asist.copy()
+            vista_asist["Asistencia %"] = vista_asist["Asistencia %"].map(
+                lambda v: "" if v is None or pd.isna(v) else f"{float(v):.1f} %".replace(".", ",")
+            )
+            st.dataframe(vista_asist, use_container_width=True, hide_index=True)
+            st.download_button(
+                "Descargar mes en Excel",
+                data=excel_asistencia_mes(resumen_asist, detalle_asist),
+                file_name=f"Asistencia_{MESES[mes_asist - 1]}_{anio_asist}_{grupo_resumen}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="descargar_asistencia_mes",
+            )
+
+        st.markdown("---")
+        st.subheader("Registro de la clase")
         col1, col2 = st.columns(2)
         with col1:
-            grupo_seleccionado = st.selectbox("Grupo:", grupos_asignados)
+            grupo_seleccionado = st.selectbox("Grupo:", grupos_asignados, key="asist_registro_grupo")
         with col2:
             fecha_seleccionada = st.date_input("Fecha de la clase:", datetime.today())
         nadadores_del_grupo = roster[roster['grupo'] == grupo_seleccionado]
