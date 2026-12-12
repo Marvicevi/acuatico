@@ -1348,16 +1348,21 @@ def mostrar_dashboard():
                     fig = go.Figure()
                     colores = ['#aaaaaa', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b', '#e377c2']
 
-                    # Cada eje es una prueba que el nadador ya nadó
+                    # El relleno va primero para quedar detrás de las marcas mínimas
+                    vals_nadador = [norm(mejores_tiempos.get(est, 0), est) for est in categorias_estilos]
+                    fig.add_trace(go.Scatterpolar(
+                        r=vals_nadador, theta=categorias_estilos, fill='toself',
+                        name=f'Marca de {nadador_seleccionado}',
+                        line=dict(color='#1f77b4', width=3),
+                        fillcolor='rgba(31, 119, 180, 0.28)',
+                    ))
+
                     for i, c in enumerate(cats_plot):
                         color = colores[i % len(colores)]
                         vals_c = [norm(marcas_obj[c].get(est, 0), est) for est in categorias_estilos]
                         es_actual = (c == cat_actual)
                         fig.add_trace(go.Scatterpolar(r=vals_c, theta=categorias_estilos, name=f'Mínima {c}',
                                                       line=dict(color=color, dash='solid' if es_actual else 'dot', width=3 if es_actual else 1)))
-
-                    vals_nadador = [norm(mejores_tiempos.get(est, 0), est) for est in categorias_estilos]
-                    fig.add_trace(go.Scatterpolar(r=vals_nadador, theta=categorias_estilos, fill='toself', name=f'Marca de {nadador_seleccionado}', line=dict(color='#1f77b4', width=3)))
 
                     fig.update_layout(
                         polar=dict(radialaxis=dict(visible=True, range=[160, 90])),
