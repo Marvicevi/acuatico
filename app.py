@@ -1217,7 +1217,286 @@ def tiempos_del_nadador(id_nadador):
     return tiempos[tiempos[col].map(_anio_entero) == clave].copy()
 
 
+def filas_del_nadador(df, id_nadador):
+    """Deja solo las filas de una ficha. Si no hay id, no devuelve nada."""
+    if not isinstance(df, pd.DataFrame) or df.empty or "id_nadador" not in df.columns:
+        return pd.DataFrame() if not isinstance(df, pd.DataFrame) else df.iloc[0:0]
+    clave = _anio_entero(id_nadador)
+    if clave is None:
+        return df.iloc[0:0]
+    return df[df["id_nadador"].map(_anio_entero) == clave].copy()
+
+
+def _recargar_tabla(tabla, estado, columnas):
+    supabase = init_connection()
+    if supabase is None:
+        return
+    try:
+        data = supabase.table(tabla).select("*").execute().data or []
+        st.session_state[estado] = pd.DataFrame(data) if data else pd.DataFrame(columns=columnas)
+    except Exception:
+        return
+
+
+def ficha_de_la_cuenta():
+    """Ficha ligada a la sesión. Sin vínculo, no hay nadador que mostrar."""
+    info = st.session_state.user_info if isinstance(st.session_state.user_info, dict) else {}
+    id_nad = _anio_entero(info.get("id_nadador"))
+    fichas = st.session_state.nadadores_df
+    if id_nad is None or fichas is None or getattr(fichas, "empty", True) or "id_nadador" not in fichas.columns:
+        return None
+    match = fichas[fichas["id_nadador"].map(_anio_entero) == id_nad]
+    if match.empty:
+        return None
+    return match.iloc[0]
+
+
 # --- Definición de las Páginas como Funciones ---
+
+def analisis_de_nadador(nadador_row):
+    """Telaraña, evolución y progresión de una sola ficha."""
+    nadador_seleccionado = _texto_limpio(nadador_row.get("nombre")) or "Nadador"
+    id_nadador = nadador_row.get('id_nadador', nadador_row.get('id', None))
+    cat_actual = nadador_row['categoria'] if pd.notna(nadador_row['categoria']) else ""
+    tiempos_nadador = tiempos_del_nadador(id_nadador)
+
+    col1, col2 = st.columns([1.2, 1])
+    with col1:
+        st.write(f"**Tiempos Registrados: {nadador_seleccionado}" + (f" ({cat_actual})" if cat_actual else "") + "**")
+        if not tiempos_nadador.empty:
+            _disp = tiempos_nadador.copy()
+            _disp['Tiempo'] = _disp.apply(formatear_tiempo_con_icono, axis=1)
+            st.dataframe(_disp[['fecha', 'lugar', 'estilo', 'Tiempo']], use_container_width=True)
+        else:
+            st.warning("Este nadador aún no tiene tiempos registrados.")
+    with col2:
+        st.write("**Desempeño vs. Múltiples Categorías (Telaraña)**")
+
+        # Obtener el sexo del nadador para filtrar la gráfica
+        sexo_actual = nadador_row.get('sexo', 'Masculino')
+
+        # Generar diccionario de marcas filtrado por el sexo del nadador actual
+        marcas_obj = {}
+        cats_plot = []
+
+        marcas_filtradas = st.session_state.marcas_df[st.session_state.marcas_df['sexo'] == sexo_actual] if 'sexo' in st.session_state.marcas_df.columns else st.session_state.marcas_df
+
+        for cat in marcas_filtradas['categoria'].unique():
+            subset = marcas_filtradas[marcas_filtradas['categoria'] == cat]
+            _sec_m = 'segundos' if 'segundos' in subset.columns else 'segundos_objetivo'
+            marcas_obj[cat] = dict(zip(subset['estilo'], subset[_sec_m]))
+            cats_plot.append(cat)
+
+        # Por seguridad si la BD aún no tiene marcas insertadas
+        if not marcas_obj:
+            marcas_obj = {'Temporal': {'50m Libre': 28}}
+            cats_plot = ['Temporal']
+
+        # ── Filtrar por grupo de categoría del nadador ──────────────────
+        # Guardar mapa completo ANTES de filtrar (para análisis de progresión)
+        marcas_obj_completo = dict(marcas_obj)
+        # Infantil ve sus categorías + Juvenil A1 como meta aspiracional
+        # Juvenil y Mayores ven solo su grupo
+        if 'Infantil' in cat_actual:
+            cats_grupo = [c for c in cats_plot if 'Infantil' in c or c == 'Juvenil A1']
+        elif 'Juvenil' in cat_actual:
+            cats_grupo = [c for c in cats_plot if 'Juvenil' in c]
+        elif 'Mayor' in cat_actual:
+            cats_grupo = [c for c in cats_plot if 'Mayor' in c]
+        else:
+            cats_grupo = cats_plot  # fallback: mostrar todo
+        # Aplicar filtro (solo si el filtro no dejó vacío el grupo)
+        if cats_grupo:
+            cats_plot = cats_grupo
+            marcas_obj = {k: v for k, v in marcas_obj.items() if k in cats_plot}
+        # ────────────────────────────────────────────────────────────────
+
+        # Encontrar el mejor tiempo actual del nadador (en segundos)
+        _sec2 = 'segundos_totales' if 'segundos_totales' in tiempos_nadador.columns else 'segundos'
+        mejores_tiempos = tiempos_nadador.groupby('estilo')[_sec2].min().to_dict() if not tiempos_nadador.empty else {}
+        categorias_estilos = sorted(
+            estilo for estilo, segundos in mejores_tiempos.items()
+            if pd.notna(segundos) and float(segundos) > 0
+        )
+        if not categorias_estilos:
+            st.info("La telaraña muestra solo las pruebas con un tiempo registrado. Este nadador todavía no tiene ninguna.")
+        else:
+            # Determinar categoría top automáticamente (la menor de la lista)
+            estilo_ref = categorias_estilos[0]
+            try: cat_top = min(cats_plot, key=lambda c: marcas_obj[c].get(estilo_ref, 999))
+            except: cat_top = cats_plot[0]
+
+            def norm(t, est):
+                val_obj = marcas_obj.get(cat_top, {}).get(est, 1E-9)
+                if val_obj == 0: val_obj = 1E-9
+                return (t / val_obj) * 100 if t > 0 else 180
+
+            fig = go.Figure()
+            colores = ['#aaaaaa', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b', '#e377c2']
+
+            # El relleno va primero para quedar detrás de las marcas mínimas
+            vals_nadador = [norm(mejores_tiempos.get(est, 0), est) for est in categorias_estilos]
+            fig.add_trace(go.Scatterpolar(
+                r=vals_nadador, theta=categorias_estilos, fill='toself',
+                name=f'Marca de {nadador_seleccionado}',
+                line=dict(color='#1f77b4', width=3),
+                fillcolor='rgba(31, 119, 180, 0.28)',
+            ))
+
+            for i, c in enumerate(cats_plot):
+                color = colores[i % len(colores)]
+                vals_c = [norm(marcas_obj[c].get(est, 0), est) for est in categorias_estilos]
+                es_actual = (c == cat_actual)
+                fig.add_trace(go.Scatterpolar(r=vals_c, theta=categorias_estilos, name=f'Mínima {c}',
+                                              line=dict(color=color, dash='solid' if es_actual else 'dot', width=3 if es_actual else 1)))
+
+            fig.update_layout(
+                polar=dict(radialaxis=dict(visible=True, range=[160, 90])),
+                showlegend=True,
+                title="Análisis contra metas superiores (%)",
+                legend=dict(orientation="h", yanchor="top", y=-0.2, xanchor="center", x=0.5),
+                margin=dict(l=90, r=90, t=40, b=80)
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+    # ── Evolución Temporal por Prueba ───────────────────────────────────
+    if not tiempos_nadador.empty:
+        st.markdown("---")
+        st.markdown("### 📈 Evolución Temporal por Prueba")
+        st.caption("Cada gráfica muestra cómo han evolucionado los tiempos. Las líneas son marcas mínimas de categoría.")
+        st.markdown(
+            '<span style="color:#1f77b4">&#9679; <b>Piscina Corta (25m)</b></span>'
+            '&nbsp;&nbsp;&nbsp;'
+            '<span style="color:#e07b00">&#9670; <b>Piscina Larga (50m)</b></span>',
+            unsafe_allow_html=True
+        )
+        st.markdown("")
+        _sec_col_ev = 'segundos_totales' if 'segundos_totales' in tiempos_nadador.columns else 'segundos'
+        _tf_col     = 'tiempo_formateado' if 'tiempo_formateado' in tiempos_nadador.columns else _sec_col_ev
+        estilos_nad = sorted(tiempos_nadador['estilo'].unique())
+        colores_cat = ['#636efa', '#ef553b', '#00cc96', '#ab63fa', '#ffa15a', '#19d3f3', '#ff6692']
+
+        for _i in range(0, len(estilos_nad), 2):
+            _batch = estilos_nad[_i:_i+2]
+            _cols_ev = st.columns(len(_batch))
+            for _j, _estilo in enumerate(_batch):
+                _df_est = tiempos_nadador[tiempos_nadador['estilo'] == _estilo].copy()
+                _df_est['fecha'] = pd.to_datetime(_df_est['fecha'])
+                _df_est = _df_est.sort_values('fecha')
+
+                with _cols_ev[_j]:
+                    _fig_ev = go.Figure()
+
+                    # Línea de conexión suave entre todos los puntos (orden cronológico)
+                    _fig_ev.add_trace(go.Scatter(
+                        x=_df_est['fecha'], y=_df_est[_sec_col_ev],
+                        mode='lines', showlegend=False,
+                        line=dict(color='#aaaaaa', width=2),
+                        hoverinfo='skip'
+                    ))
+
+                    # Marcadores diferenciados por tipo de piscina
+                    _POOL_STYLES = {
+                        'Piscina Corta (25m)': dict(color='#1f77b4', symbol='circle',  label='🏊 Corta (25m)'),
+                        'Piscina Larga (50m)': dict(color='#e07b00', symbol='diamond', label='🌊 Larga (50m)'),
+                    }
+                    _has_tipo = 'tipo_piscina' in _df_est.columns
+                    for _tipo_pool, _ps in _POOL_STYLES.items():
+                        if _has_tipo:
+                            _sub = _df_est[_df_est['tipo_piscina'] == _tipo_pool]
+                        else:
+                            _sub = _df_est if _tipo_pool == 'Piscina Corta (25m)' else _df_est.iloc[0:0]
+                        if _sub.empty:
+                            continue
+                        _fig_ev.add_trace(go.Scatter(
+                            x=_sub['fecha'], y=_sub[_sec_col_ev],
+                            mode='markers',
+                            name=_ps['label'],
+                            marker=dict(color=_ps['color'], symbol=_ps['symbol'],
+                                        size=12, line=dict(width=1.5, color='white')),
+                            customdata=_sub[_tf_col].values,
+                            hovertemplate='<b>%{customdata}</b><br>%{x|%d/%m/%Y}<extra>'
+                                          + _ps['label'] + '</extra>',
+                            showlegend=False
+                        ))
+
+                    # Líneas horizontales de marcas mínimas por categoría
+                    _ci = 0
+                    for _cat_m, _marcas_m in marcas_obj.items():
+                        if _estilo in _marcas_m:
+                            _fig_ev.add_hline(
+                                y=_marcas_m[_estilo],
+                                line_dash='solid' if _cat_m == cat_actual else 'dash',
+                                line_color=colores_cat[_ci % len(colores_cat)],
+                                line_width=2.5 if _cat_m == cat_actual else 1.5,
+                                annotation_text=_cat_m,
+                                annotation_position="right",
+                                annotation_font=dict(size=10)
+                            )
+                        _ci += 1
+
+                    _fig_ev.update_layout(
+                        title=dict(text=f"<b>{_estilo}</b>", font=dict(size=14)),
+                        xaxis=dict(title="Fecha", tickformat="%b %Y"),
+                        yaxis=dict(title="Segundos", autorange=True),
+                        showlegend=False,
+                        margin=dict(l=55, r=130, t=45, b=40),
+                        height=320,
+                        plot_bgcolor='rgba(0,0,0,0)',
+                        paper_bgcolor='rgba(0,0,0,0)'
+                    )
+                    st.plotly_chart(_fig_ev, use_container_width=True)
+    # ──────────────────────────────────────────────────────────────────────
+
+    # ── Bloque de progresión hacia siguiente categoría ───────────────
+    SIGUIENTE_CAT = {
+        'Infantil A': 'Infantil B1', 'Infantil B1': 'Infantil B2',
+        'Infantil B2': 'Juvenil A1', 'Juvenil A1': 'Juvenil A2',
+        'Juvenil A2': 'Juvenil B',   'Juvenil B': 'Mayores',
+        'Mayores': None
+    }
+    next_cat = SIGUIENTE_CAT.get(cat_actual)
+    _sec2b = 'segundos_totales' if 'segundos_totales' in tiempos_nadador.columns else 'segundos'
+    mejores_seg = tiempos_nadador.groupby('estilo')[_sec2b].min().to_dict() if not tiempos_nadador.empty else {}
+
+    if next_cat and next_cat in marcas_obj_completo and mejores_seg:
+        next_marks = marcas_obj_completo[next_cat]
+        estilos_comunes = [e for e in next_marks if e in mejores_seg]
+        if estilos_comunes:
+            st.markdown(f"### 🎯 ¿Cuánto falta para **{next_cat}**?")
+            todos_ok = all(mejores_seg[e] <= next_marks[e] for e in estilos_comunes)
+            if todos_ok:
+                diferencias = [next_marks[e] - mejores_seg[e] for e in estilos_comunes]
+                prom = sum(diferencias) / len(diferencias)
+                st.success(
+                    f"🎉 **¡Felicitaciones, {nadador_seleccionado}!** "
+                    f"Ya superas **todas** las marcas mínimas de {next_cat}. "
+                    f"Estás en promedio **{segundos_a_tiempo(prom)} por encima** de cada marca objetivo."
+                )
+            else:
+                cols_prog = st.columns(len(estilos_comunes))
+                for i, estilo in enumerate(estilos_comunes):
+                    tiempo_nad = mejores_seg[estilo]
+                    objetivo  = next_marks[estilo]
+                    diferencia = tiempo_nad - objetivo
+                    with cols_prog[i]:
+                        if diferencia <= 0:  # ya clasificó en este estilo
+                            st.success(
+                                f"**{estilo}**\n\n"
+                                f"✅ Clasificado\n\n"
+                                f"Tu marca: `{segundos_a_tiempo(tiempo_nad)}`\n\n"
+                                f"Superaste por `{segundos_a_tiempo(abs(diferencia))}`"
+                            )
+                        else:
+                            st.warning(
+                                f"**{estilo}**\n\n"
+                                f"⏱️ Faltan `{segundos_a_tiempo(diferencia)}`\n\n"
+                                f"Tu marca: `{segundos_a_tiempo(tiempo_nad)}`\n\n"
+                                f"Objetivo: `{segundos_a_tiempo(objetivo)}`"
+                            )
+    elif not next_cat:
+        st.info(f"🏆 **{nadador_seleccionado}** ya está en la categoría máxima (**Mayores**).")
+    # ───────────────────────────────────────────────────────────────────
 
 def mostrar_dashboard():
     """Muestra el contenido de la página Dashboard."""
@@ -1270,273 +1549,201 @@ def mostrar_dashboard():
         
         if nadador_seleccionado:
             nadador_row = nadadores_del_grupo[nadadores_del_grupo['nombre'] == nadador_seleccionado].iloc[0]
-            id_nadador = nadador_row.get('id_nadador', nadador_row.get('id', None))
-            cat_actual = nadador_row['categoria'] if pd.notna(nadador_row['categoria']) else ""
-            tiempos_nadador = tiempos_del_nadador(id_nadador)
-            
-            col1, col2 = st.columns([1.2, 1])
-            with col1:
-                st.write(f"**Tiempos Registrados: {nadador_seleccionado}" + (f" ({cat_actual})" if cat_actual else "") + "**")
-                if not tiempos_nadador.empty:
-                    _disp = tiempos_nadador.copy()
-                    _disp['Tiempo'] = _disp.apply(formatear_tiempo_con_icono, axis=1)
-                    st.dataframe(_disp[['fecha', 'lugar', 'estilo', 'Tiempo']], use_container_width=True)
-                else:
-                    st.warning("Este nadador aún no tiene tiempos registrados.")
-            with col2:
-                st.write("**Desempeño vs. Múltiples Categorías (Telaraña)**")
-                
-                # Obtener el sexo del nadador para filtrar la gráfica
-                sexo_actual = nadador_row.get('sexo', 'Masculino')
-                
-                # Generar diccionario de marcas filtrado por el sexo del nadador actual
-                marcas_obj = {}
-                cats_plot = []
-                
-                marcas_filtradas = st.session_state.marcas_df[st.session_state.marcas_df['sexo'] == sexo_actual] if 'sexo' in st.session_state.marcas_df.columns else st.session_state.marcas_df
-                
-                for cat in marcas_filtradas['categoria'].unique():
-                    subset = marcas_filtradas[marcas_filtradas['categoria'] == cat]
-                    _sec_m = 'segundos' if 'segundos' in subset.columns else 'segundos_objetivo'
-                    marcas_obj[cat] = dict(zip(subset['estilo'], subset[_sec_m]))
-                    cats_plot.append(cat)
-                
-                # Por seguridad si la BD aún no tiene marcas insertadas
-                if not marcas_obj:
-                    marcas_obj = {'Temporal': {'50m Libre': 28}}
-                    cats_plot = ['Temporal']
-                
-                # ── Filtrar por grupo de categoría del nadador ──────────────────
-                # Guardar mapa completo ANTES de filtrar (para análisis de progresión)
-                marcas_obj_completo = dict(marcas_obj)
-                # Infantil ve sus categorías + Juvenil A1 como meta aspiracional
-                # Juvenil y Mayores ven solo su grupo
-                if 'Infantil' in cat_actual:
-                    cats_grupo = [c for c in cats_plot if 'Infantil' in c or c == 'Juvenil A1']
-                elif 'Juvenil' in cat_actual:
-                    cats_grupo = [c for c in cats_plot if 'Juvenil' in c]
-                elif 'Mayor' in cat_actual:
-                    cats_grupo = [c for c in cats_plot if 'Mayor' in c]
-                else:
-                    cats_grupo = cats_plot  # fallback: mostrar todo
-                # Aplicar filtro (solo si el filtro no dejó vacío el grupo)
-                if cats_grupo:
-                    cats_plot = cats_grupo
-                    marcas_obj = {k: v for k, v in marcas_obj.items() if k in cats_plot}
-                # ────────────────────────────────────────────────────────────────
-                
-                # Encontrar el mejor tiempo actual del nadador (en segundos)
-                _sec2 = 'segundos_totales' if 'segundos_totales' in tiempos_nadador.columns else 'segundos'
-                mejores_tiempos = tiempos_nadador.groupby('estilo')[_sec2].min().to_dict() if not tiempos_nadador.empty else {}
-                categorias_estilos = sorted(
-                    estilo for estilo, segundos in mejores_tiempos.items()
-                    if pd.notna(segundos) and float(segundos) > 0
-                )
-                if not categorias_estilos:
-                    st.info("La telaraña muestra solo las pruebas con un tiempo registrado. Este nadador todavía no tiene ninguna.")
-                else:
-                    # Determinar categoría top automáticamente (la menor de la lista)
-                    estilo_ref = categorias_estilos[0]
-                    try: cat_top = min(cats_plot, key=lambda c: marcas_obj[c].get(estilo_ref, 999))
-                    except: cat_top = cats_plot[0]
-
-                    def norm(t, est):
-                        val_obj = marcas_obj.get(cat_top, {}).get(est, 1E-9)
-                        if val_obj == 0: val_obj = 1E-9
-                        return (t / val_obj) * 100 if t > 0 else 180
-
-                    fig = go.Figure()
-                    colores = ['#aaaaaa', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b', '#e377c2']
-
-                    # El relleno va primero para quedar detrás de las marcas mínimas
-                    vals_nadador = [norm(mejores_tiempos.get(est, 0), est) for est in categorias_estilos]
-                    fig.add_trace(go.Scatterpolar(
-                        r=vals_nadador, theta=categorias_estilos, fill='toself',
-                        name=f'Marca de {nadador_seleccionado}',
-                        line=dict(color='#1f77b4', width=3),
-                        fillcolor='rgba(31, 119, 180, 0.28)',
-                    ))
-
-                    for i, c in enumerate(cats_plot):
-                        color = colores[i % len(colores)]
-                        vals_c = [norm(marcas_obj[c].get(est, 0), est) for est in categorias_estilos]
-                        es_actual = (c == cat_actual)
-                        fig.add_trace(go.Scatterpolar(r=vals_c, theta=categorias_estilos, name=f'Mínima {c}',
-                                                      line=dict(color=color, dash='solid' if es_actual else 'dot', width=3 if es_actual else 1)))
-
-                    fig.update_layout(
-                        polar=dict(radialaxis=dict(visible=True, range=[160, 90])),
-                        showlegend=True,
-                        title="Análisis contra metas superiores (%)",
-                        legend=dict(orientation="h", yanchor="top", y=-0.2, xanchor="center", x=0.5),
-                        margin=dict(l=90, r=90, t=40, b=80)
-                    )
-                    st.plotly_chart(fig, use_container_width=True)
-
-            # ── Evolución Temporal por Prueba ───────────────────────────────────
-            if not tiempos_nadador.empty:
-                st.markdown("---")
-                st.markdown("### 📈 Evolución Temporal por Prueba")
-                st.caption("Cada gráfica muestra cómo han evolucionado los tiempos. Las líneas son marcas mínimas de categoría.")
-                st.markdown(
-                    '<span style="color:#1f77b4">&#9679; <b>Piscina Corta (25m)</b></span>'
-                    '&nbsp;&nbsp;&nbsp;'
-                    '<span style="color:#e07b00">&#9670; <b>Piscina Larga (50m)</b></span>',
-                    unsafe_allow_html=True
-                )
-                st.markdown("")
-                _sec_col_ev = 'segundos_totales' if 'segundos_totales' in tiempos_nadador.columns else 'segundos'
-                _tf_col     = 'tiempo_formateado' if 'tiempo_formateado' in tiempos_nadador.columns else _sec_col_ev
-                estilos_nad = sorted(tiempos_nadador['estilo'].unique())
-                colores_cat = ['#636efa', '#ef553b', '#00cc96', '#ab63fa', '#ffa15a', '#19d3f3', '#ff6692']
-
-                for _i in range(0, len(estilos_nad), 2):
-                    _batch = estilos_nad[_i:_i+2]
-                    _cols_ev = st.columns(len(_batch))
-                    for _j, _estilo in enumerate(_batch):
-                        _df_est = tiempos_nadador[tiempos_nadador['estilo'] == _estilo].copy()
-                        _df_est['fecha'] = pd.to_datetime(_df_est['fecha'])
-                        _df_est = _df_est.sort_values('fecha')
-
-                        with _cols_ev[_j]:
-                            _fig_ev = go.Figure()
-
-                            # Línea de conexión suave entre todos los puntos (orden cronológico)
-                            _fig_ev.add_trace(go.Scatter(
-                                x=_df_est['fecha'], y=_df_est[_sec_col_ev],
-                                mode='lines', showlegend=False,
-                                line=dict(color='#aaaaaa', width=2),
-                                hoverinfo='skip'
-                            ))
-
-                            # Marcadores diferenciados por tipo de piscina
-                            _POOL_STYLES = {
-                                'Piscina Corta (25m)': dict(color='#1f77b4', symbol='circle',  label='🏊 Corta (25m)'),
-                                'Piscina Larga (50m)': dict(color='#e07b00', symbol='diamond', label='🌊 Larga (50m)'),
-                            }
-                            _has_tipo = 'tipo_piscina' in _df_est.columns
-                            for _tipo_pool, _ps in _POOL_STYLES.items():
-                                if _has_tipo:
-                                    _sub = _df_est[_df_est['tipo_piscina'] == _tipo_pool]
-                                else:
-                                    _sub = _df_est if _tipo_pool == 'Piscina Corta (25m)' else _df_est.iloc[0:0]
-                                if _sub.empty:
-                                    continue
-                                _fig_ev.add_trace(go.Scatter(
-                                    x=_sub['fecha'], y=_sub[_sec_col_ev],
-                                    mode='markers',
-                                    name=_ps['label'],
-                                    marker=dict(color=_ps['color'], symbol=_ps['symbol'],
-                                                size=12, line=dict(width=1.5, color='white')),
-                                    customdata=_sub[_tf_col].values,
-                                    hovertemplate='<b>%{customdata}</b><br>%{x|%d/%m/%Y}<extra>'
-                                                  + _ps['label'] + '</extra>',
-                                    showlegend=False
-                                ))
-
-                            # Líneas horizontales de marcas mínimas por categoría
-                            _ci = 0
-                            for _cat_m, _marcas_m in marcas_obj.items():
-                                if _estilo in _marcas_m:
-                                    _fig_ev.add_hline(
-                                        y=_marcas_m[_estilo],
-                                        line_dash='solid' if _cat_m == cat_actual else 'dash',
-                                        line_color=colores_cat[_ci % len(colores_cat)],
-                                        line_width=2.5 if _cat_m == cat_actual else 1.5,
-                                        annotation_text=_cat_m,
-                                        annotation_position="right",
-                                        annotation_font=dict(size=10)
-                                    )
-                                _ci += 1
-
-                            _fig_ev.update_layout(
-                                title=dict(text=f"<b>{_estilo}</b>", font=dict(size=14)),
-                                xaxis=dict(title="Fecha", tickformat="%b %Y"),
-                                yaxis=dict(title="Segundos", autorange=True),
-                                showlegend=False,
-                                margin=dict(l=55, r=130, t=45, b=40),
-                                height=320,
-                                plot_bgcolor='rgba(0,0,0,0)',
-                                paper_bgcolor='rgba(0,0,0,0)'
-                            )
-                            st.plotly_chart(_fig_ev, use_container_width=True)
-            # ──────────────────────────────────────────────────────────────────────
-
-            # ── Bloque de progresión hacia siguiente categoría ───────────────
-            SIGUIENTE_CAT = {
-                'Infantil A': 'Infantil B1', 'Infantil B1': 'Infantil B2',
-                'Infantil B2': 'Juvenil A1', 'Juvenil A1': 'Juvenil A2',
-                'Juvenil A2': 'Juvenil B',   'Juvenil B': 'Mayores',
-                'Mayores': None
-            }
-            next_cat = SIGUIENTE_CAT.get(cat_actual)
-            _sec2b = 'segundos_totales' if 'segundos_totales' in tiempos_nadador.columns else 'segundos'
-            mejores_seg = tiempos_nadador.groupby('estilo')[_sec2b].min().to_dict() if not tiempos_nadador.empty else {}
-
-            if next_cat and next_cat in marcas_obj_completo and mejores_seg:
-                next_marks = marcas_obj_completo[next_cat]
-                estilos_comunes = [e for e in next_marks if e in mejores_seg]
-                if estilos_comunes:
-                    st.markdown(f"### 🎯 ¿Cuánto falta para **{next_cat}**?")
-                    todos_ok = all(mejores_seg[e] <= next_marks[e] for e in estilos_comunes)
-                    if todos_ok:
-                        diferencias = [next_marks[e] - mejores_seg[e] for e in estilos_comunes]
-                        prom = sum(diferencias) / len(diferencias)
-                        st.success(
-                            f"🎉 **¡Felicitaciones, {nadador_seleccionado}!** "
-                            f"Ya superas **todas** las marcas mínimas de {next_cat}. "
-                            f"Estás en promedio **{segundos_a_tiempo(prom)} por encima** de cada marca objetivo."
-                        )
-                    else:
-                        cols_prog = st.columns(len(estilos_comunes))
-                        for i, estilo in enumerate(estilos_comunes):
-                            tiempo_nad = mejores_seg[estilo]
-                            objetivo  = next_marks[estilo]
-                            diferencia = tiempo_nad - objetivo
-                            with cols_prog[i]:
-                                if diferencia <= 0:  # ya clasificó en este estilo
-                                    st.success(
-                                        f"**{estilo}**\n\n"
-                                        f"✅ Clasificado\n\n"
-                                        f"Tu marca: `{segundos_a_tiempo(tiempo_nad)}`\n\n"
-                                        f"Superaste por `{segundos_a_tiempo(abs(diferencia))}`"
-                                    )
-                                else:
-                                    st.warning(
-                                        f"**{estilo}**\n\n"
-                                        f"⏱️ Faltan `{segundos_a_tiempo(diferencia)}`\n\n"
-                                        f"Tu marca: `{segundos_a_tiempo(tiempo_nad)}`\n\n"
-                                        f"Objetivo: `{segundos_a_tiempo(objetivo)}`"
-                                    )
-            elif not next_cat:
-                st.info(f"🏆 **{nadador_seleccionado}** ya está en la categoría máxima (**Mayores**).")
-            # ───────────────────────────────────────────────────────────────────
+            analisis_de_nadador(nadador_row)
 
     elif st.session_state.user_role == 'Nadador':
-        st.header("Mi Progreso Personal")
-        user_info = st.session_state.user_info
-        id_nadador = _anio_entero(user_info.get("id_nadador"))
-        ficha = st.session_state.nadadores_df.iloc[0:0]
-        if id_nadador is not None and "id_nadador" in st.session_state.nadadores_df.columns:
-            ficha = st.session_state.nadadores_df[st.session_state.nadadores_df["id_nadador"].map(_anio_entero) == id_nadador]
-        if id_nadador is None or ficha.empty:
-            st.warning("Tu cuenta todavía no está vinculada a un nadador. El administrador debe asignarte la ficha en Admin Usuarios.")
-        else:
-            yo = ficha.iloc[0]
-            cat_yo = yo.get("categoria") or ""
-            st.subheader(f"{yo.get('nombre')} · {cat_yo}" if cat_yo else str(yo.get("nombre") or ""))
-            tiempos_nadador = st.session_state.tiempos_df[st.session_state.tiempos_df["id_nadador"].map(_anio_entero) == id_nadador] if "id_nadador" in st.session_state.tiempos_df.columns else st.session_state.tiempos_df.iloc[0:0]
-            st.subheader("Mis Tiempos Registrados")
-            if not tiempos_nadador.empty:
-                _disp = tiempos_nadador.copy()
-                _disp['Tiempo'] = _disp.apply(formatear_tiempo_con_icono, axis=1)
-                st.dataframe(_disp[['fecha', 'lugar', 'estilo', 'Tiempo']], use_container_width=True)
-            else:
-                st.warning("Aún no tienes tiempos registrados.")
-            st.subheader("Mi Gráfica de Progreso")
-            st.info("La gráfica de telaraña se mostrará aquí.")
+        mostrar_ficha_propia()
     else:
         st.error("Rol no reconocido o cuenta pendiente.")
+
+
+def _asistencia_de_uno(ficha):
+    """Porcentaje y detalle del mes, solo de esta ficha, sin poder editar la lista."""
+    st.caption("El porcentaje usa solo los días en que se guardó la lista de este nadador. Completa y parcial cuentan como asistencia.")
+    hoy = datetime.now()
+    col_mes, col_anio = st.columns(2)
+    with col_mes:
+        mes = st.selectbox(
+            "Mes",
+            list(range(1, 13)),
+            index=hoy.month - 1,
+            format_func=lambda m: MESES[m - 1],
+            key="apod_asist_mes",
+        )
+    with col_anio:
+        anio = st.selectbox("Año", [hoy.year, hoy.year - 1], key="apod_asist_anio")
+    inicio = date(anio, mes, 1)
+    fin = date(anio + 1, 1, 1) if mes == 12 else date(anio, mes + 1, 1)
+    marcas = leer_asistencias_entre(inicio, fin)
+    una = pd.DataFrame([ficha])
+    resumen, detalle = resumen_asistencia_mes(marcas, una)
+    if resumen.empty:
+        st.info("No hay una ficha para calcular la asistencia.")
+        return
+    fila = resumen.iloc[0]
+    tomadas = int(fila["Tomas"] or 0)
+    porcentaje = fila["Asistencia %"]
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Listas del mes", tomadas)
+    m2.metric("Completa + parcial", int(fila["Completa"] or 0) + int(fila["Parcial"] or 0))
+    m3.metric(
+        "Asistencia",
+        "—" if porcentaje is None or pd.isna(porcentaje) else f"{float(porcentaje):.1f} %".replace(".", ","),
+    )
+    if tomadas == 0:
+        st.info(f"En {MESES[mes - 1]} {anio} no hay una lista guardada de este nadador.")
+    else:
+        vista = detalle.drop(columns=["Nadador"], errors="ignore")
+        st.dataframe(vista, use_container_width=True, hide_index=True)
+        st.download_button(
+            "Descargar mes en Excel",
+            data=excel_asistencia_mes(resumen, detalle),
+            file_name=f"Asistencia_{MESES[mes - 1]}_{anio}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="descargar_asistencia_nadador",
+        )
+
+    notas = filas_del_nadador(st.session_state.get("incidencias_df"), ficha.get("id_nadador"))
+    st.markdown("**Notas de este nadador**")
+    if notas.empty:
+        st.caption("No hay notas escritas sobre este nadador.")
+        return
+    notas = notas.copy()
+    if "fecha" in notas.columns:
+        notas["fecha"] = notas["fecha"].map(_fecha_corta)
+    cols = [c for c in ["fecha", "tipo", "descripcion"] if c in notas.columns]
+    st.dataframe(notas[cols], use_container_width=True, hide_index=True)
+
+
+def _medidas_de_uno(id_nadador, nombre):
+    dfis = filas_del_nadador(st.session_state.get("datos_fisicos_df"), id_nadador)
+    if dfis.empty:
+        st.info("Todavía no hay medidas de este nadador.")
+        return
+    hist = dfis.copy()
+    hist["fecha"] = pd.to_datetime(hist["fecha"])
+    hist = hist.sort_values("fecha")
+    if "peso_kg" in hist.columns and "estatura_cm" in hist.columns:
+        hist["IMC"] = (hist["peso_kg"] / ((hist["estatura_cm"] / 100) ** 2)).round(2)
+    if "envergadura_cm" in hist.columns and "estatura_cm" in hist.columns:
+        hist["Env/Est"] = (hist["envergadura_cm"] / hist["estatura_cm"]).round(3)
+    cols = [c for c in ["fecha", "estatura_cm", "peso_kg", "IMC", "envergadura_cm", "Env/Est", "talla_sentado_cm", "porc_grasa", "observaciones"] if c in hist.columns]
+    st.dataframe(hist[cols], use_container_width=True, hide_index=True)
+
+    fig_talla = go.Figure()
+    fig_talla.add_trace(go.Scatter(x=hist["fecha"], y=hist["estatura_cm"], name="Estatura (cm)", line=dict(color="#1f77b4", width=2)))
+    if "envergadura_cm" in hist.columns:
+        fig_talla.add_trace(go.Scatter(x=hist["fecha"], y=hist["envergadura_cm"], name="Envergadura (cm)", line=dict(color="#2ca02c", width=2, dash="dash")))
+    if "talla_sentado_cm" in hist.columns:
+        fig_talla.add_trace(go.Scatter(x=hist["fecha"], y=hist["talla_sentado_cm"], name="Talla sentado (cm)", line=dict(color="#9467bd", width=2, dash="dot")))
+    fig_talla.update_layout(
+        title=f"Medidas de longitud — {nombre}",
+        xaxis=dict(title="Fecha"), yaxis=dict(title="cm"),
+        legend=dict(orientation="h", y=-0.25), height=320,
+        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+    )
+    st.plotly_chart(fig_talla, use_container_width=True)
+
+    fig_comp = go.Figure()
+    fig_comp.add_trace(go.Scatter(x=hist["fecha"], y=hist["peso_kg"], name="Peso (kg)", line=dict(color="#e07b00", width=2)))
+    if "porc_grasa" in hist.columns:
+        fig_comp.add_trace(go.Scatter(x=hist["fecha"], y=hist["porc_grasa"], name="% Grasa", line=dict(color="#d62728", width=2, dash="dash"), yaxis="y2"))
+    fig_comp.update_layout(
+        title=f"Composición corporal — {nombre}",
+        xaxis=dict(title="Fecha"),
+        yaxis=dict(title="Peso (kg)"),
+        yaxis2=dict(title="% Grasa", overlaying="y", side="right"),
+        legend=dict(orientation="h", y=-0.25), height=320,
+        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+    )
+    st.plotly_chart(fig_comp, use_container_width=True)
+
+
+def _tiempos_y_tests_de_uno(id_nadador):
+    st.markdown("**Competencia**")
+    competencia = tiempos_del_nadador(id_nadador)
+    if competencia.empty:
+        st.caption("Todavía no hay tiempos de competencia.")
+    else:
+        vista = competencia.copy()
+        vista["Tiempo"] = vista.apply(formatear_tiempo_con_icono, axis=1)
+        cols = [c for c in ["fecha", "lugar", "estilo", "Tiempo", "tipo_piscina"] if c in vista.columns]
+        st.dataframe(vista[cols], use_container_width=True, hide_index=True)
+
+    st.markdown("**Entrenamiento**")
+    entrenamiento = filas_del_nadador(st.session_state.get("tiempos_ent_df"), id_nadador)
+    if entrenamiento.empty:
+        st.caption("Todavía no hay tiempos de entrenamiento.")
+    else:
+        cols_e = [c for c in ["fecha", "prueba", "tiempo_formateado", "serie", "tipo_piscina", "observaciones"] if c in entrenamiento.columns]
+        st.dataframe(entrenamiento[cols_e], use_container_width=True, hide_index=True)
+
+    st.markdown("**Tests**")
+    resultados = filas_del_nadador(st.session_state.get("resultados_test_df"), id_nadador)
+    if resultados.empty:
+        st.caption("Todavía no hay resultados de tests.")
+        return
+    tests = st.session_state.get("tests_df", pd.DataFrame())
+    nombres = {}
+    fechas = {}
+    if isinstance(tests, pd.DataFrame) and not tests.empty and "id" in tests.columns:
+        for _, test in tests.iterrows():
+            clave = _anio_entero(test.get("id"))
+            if clave is None:
+                continue
+            nombres[clave] = _texto_limpio(test.get("nombre"))
+            fechas[clave] = _fecha_corta(test.get("fecha"))
+    resultados = resultados.copy()
+    resultados["Test"] = resultados["id_test"].map(lambda valor: nombres.get(_anio_entero(valor), ""))
+    resultados["Fecha del test"] = resultados["id_test"].map(lambda valor: fechas.get(_anio_entero(valor), ""))
+    cols_t = [c for c in ["Fecha del test", "Test", "resultado", "observaciones"] if c in resultados.columns]
+    st.dataframe(resultados[cols_t], use_container_width=True, hide_index=True)
+
+
+def mostrar_ficha_propia():
+    """La ficha del nadador ligado a esta cuenta. El nadador y su familia entran con el mismo correo."""
+    ficha = ficha_de_la_cuenta()
+    if ficha is None:
+        st.header("Ficha de tu nadador")
+        st.warning("Esta cuenta todavía no está vinculada a un nadador. El master tiene que asignar la ficha en Admin Usuarios.")
+        return
+
+    refrescar_tiempos()
+    _recargar_tabla("datos_fisicos", "datos_fisicos_df", ["id", "id_nadador", "fecha", "estatura_cm", "peso_kg", "envergadura_cm", "talla_sentado_cm", "porc_grasa", "observaciones"])
+    _recargar_tabla("resultados_test", "resultados_test_df", ["id", "id_test", "id_nadador", "resultado", "observaciones"])
+    _recargar_tabla("tests", "tests_df", ["id", "nombre", "fecha", "grupo", "descripcion"])
+    _recargar_tabla("tiempos_entrenamiento", "tiempos_ent_df", ["id", "id_nadador", "fecha", "prueba", "tiempo_formateado", "segundos_totales", "serie", "tipo_piscina", "observaciones"])
+    _recargar_tabla("incidencias_clase", "incidencias_df", ["id", "fecha", "grupo", "tipo", "id_nadador", "descripcion"])
+
+    nombre = _texto_limpio(ficha.get("nombre")) or "Nadador"
+    calculada = con_edad_y_categoria(pd.DataFrame([ficha.to_dict()]))
+    fila = calculada.iloc[0]
+    edad = _texto_limpio(fila.get("edad"))
+    categoria = _texto_limpio(fila.get("categoria"))
+    grupo = _texto_limpio(fila.get("grupo"))
+    sexo = _texto_limpio(fila.get("sexo"))
+    nacimiento = formatear_fecha_nacimiento(ficha.get("fecha_nacimiento"))
+    st.header(nombre)
+    datos = {
+        "Fecha de nacimiento": nacimiento,
+        "Edad": edad,
+        "Categoría": categoria,
+        "Grupo": grupo,
+        "Sexo": sexo,
+    }
+    st.dataframe(pd.DataFrame([datos]), use_container_width=True, hide_index=True)
+    st.caption("Solo lectura. Con este correo se ve únicamente a este nadador.")
+
+    tab_ev, tab_as, tab_med, tab_ti = st.tabs(["Evolución", "Asistencia", "Medidas", "Tiempos y tests"])
+    with tab_ev:
+        analisis_de_nadador(ficha)
+    with tab_as:
+        _asistencia_de_uno(ficha)
+    with tab_med:
+        _medidas_de_uno(ficha.get("id_nadador"), nombre)
+    with tab_ti:
+        _tiempos_y_tests_de_uno(ficha.get("id_nadador"))
+
 
 def mostrar_asistencia():
     """Muestra el resumen del mes y, debajo, el registro de la clase."""
@@ -2707,7 +2914,7 @@ def panel_master():
             etiquetas_fichas[f"{ficha.get('nombre')} ({ficha.get('grupo') or 'sin grupo'}){marca}"] = id_ficha
 
     with st.expander("➕ Crear Nueva Cuenta", expanded=True):
-        st.caption("La contraseña que escribas es temporal. En el primer ingreso, esa persona tendrá que cambiarla.")
+        st.caption("La contraseña que escribas es temporal. En el primer ingreso hay que cambiarla. Para una familia, crea una cuenta Nadador con el correo que te den y elige la ficha: con ese correo ven solo a ese nadador.")
         with st.form("form_crear_usuario"):
             c1, c2 = st.columns(2)
             with c1:
@@ -2724,18 +2931,20 @@ def panel_master():
             
             if st.form_submit_button("Crear y Autorizar Usuario"):
                 if nuevo_nombre and nuevo_email and nueva_clave:
-                    if nuevo_email in st.session_state.usuarios_df['email'].values:
+                    correo = nuevo_email.strip().lower()
+                    correos = st.session_state.usuarios_df["email"].astype(str).str.strip().str.lower()
+                    if correo in correos.values:
                         st.error("Este correo ya existe en la base de datos.")
                     elif nuevo_rol == "Nadador" and ficha_cuenta == "—":
-                        st.error("Elige la ficha del nadador. Esa es la información que verá en su dashboard.")
+                        st.error("Elige la ficha del nadador. Esa cuenta solo verá a ese nadador.")
                     else:
                         supabase = init_connection()
                         if supabase:
                             try:
                                 rec_usuario = {
-                                    "nombre": nuevo_nombre, "email": nuevo_email,
+                                    "nombre": nuevo_nombre, "email": correo,
                                     "clave": nueva_clave, "rol": nuevo_rol, "validado": True,
-                                    "grupos_asignados": nuevos_grupos,
+                                    "grupos_asignados": [] if nuevo_rol == "Nadador" else nuevos_grupos,
                                     "debe_cambiar_clave": True,
                                 }
                                 if nuevo_rol == "Nadador":
@@ -2778,7 +2987,7 @@ def panel_master():
 
     st.markdown("---")
     st.subheader("Vincular una cuenta que ya existe")
-    st.write("La cuenta entra al dashboard del nadador. La ficha es el registro deportivo. Aquí se unen las dos.")
+    st.write("La cuenta de nadador queda ligada a una sola ficha. Con ese correo se ve solo a ese nadador.")
     cuentas_nad = st.session_state.usuarios_df
     if "rol" in cuentas_nad.columns:
         cuentas_nad = cuentas_nad[cuentas_nad["rol"] == "Nadador"]
