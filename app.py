@@ -6,12 +6,13 @@
 
 import hashlib
 import hmac
+import io
 import time
 
 import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
-from datetime import datetime
+from datetime import date, datetime
 from st_aggrid import AgGrid, DataReturnMode, GridOptionsBuilder
 try:
     from supabase import create_client, Client
@@ -312,6 +313,122 @@ def _resumen_asistencia(recs, fecha):
         f"Asistencia del {fecha.strftime('%d-%m-%Y')}: "
         f"{completas} completa(s), {parciales} parcial(es), {ausentes} ausente(s)."
     )
+
+
+MESES = [
+    "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
+]
+
+
+def _estado_asistencia(valor):
+    """Une el nombre viejo Presente con Completa."""
+    texto = _texto_limpio(valor)
+    if texto in ("Presente", "Completa"):
+        return "Completa"
+    if texto == "Parcial":
+        return "Parcial"
+    if texto == "Ausente":
+        return "Ausente"
+    return ""
+
+
+def _fecha_corta(valor):
+    fecha = parse_fecha_nacimiento(valor)
+    if not fecha or fecha == "invalid":
+        return _texto_limpio(valor)
+    return fecha.strftime("%d/%m/%Y")
+
+
+def leer_asistencias_entre(inicio, fin):
+    """Listas guardadas desde inicio inclusive hasta fin exclusive."""
+    vacio = pd.DataFrame(columns=["id_nadador", "fecha", "estado", "observacion"])
+    supabase = init_connection()
+    if supabase is None:
+        return vacio
+    try:
+        data = (
+            supabase.table("asistencias")
+            .select("id_nadador,fecha,estado,observacion")
+            .gte("fecha", inicio.isoformat())
+            .lt("fecha", fin.isoformat())
+            .execute()
+            .data
+            or []
+        )
+        return pd.DataFrame(data) if data else vacio
+    except Exception as e:
+        st.warning(f"No se pudo leer la asistencia del mes: {e}")
+        return vacio
+
+
+def resumen_asistencia_mes(asistencias, nadadores):
+    """Porcentaje de cada nadador sobre las listas en las que él aparece."""
+    columnas = ["Nadador", "Grupo", "Tomas", "Completa", "Parcial", "Ausencia", "Asistencia %"]
+    detalle_cols = ["Fecha", "Nadador", "Grupo", "Estado", "Observación"]
+    if nadadores is None or nadadores.empty or "id_nadador" not in nadadores.columns:
+        return pd.DataFrame(columns=columnas), pd.DataFrame(columns=detalle_cols)
+    fichas = nadadores.copy()
+    fichas["id_nadador"] = fichas["id_nadador"].map(_anio_entero)
+    fichas = fichas[fichas["id_nadador"].notna()]
+    nombres = dict(zip(fichas["id_nadador"], fichas["nombre"].map(_texto_limpio)))
+    grupos = {
+        i: _texto_limpio(g)
+        for i, g in zip(fichas["id_nadador"], fichas.get("grupo", pd.Series(dtype=str)))
+    }
+    marcas = asistencias.copy() if isinstance(asistencias, pd.DataFrame) else pd.DataFrame()
+    if not marcas.empty and "id_nadador" in marcas.columns:
+        marcas["id_nadador"] = marcas["id_nadador"].map(_anio_entero)
+        marcas = marcas[marcas["id_nadador"].isin(nombres)]
+        marcas["estado_norm"] = marcas["estado"].map(_estado_asistencia) if "estado" in marcas.columns else ""
+        marcas = marcas[marcas["estado_norm"] != ""]
+    else:
+        marcas = pd.DataFrame(columns=["id_nadador", "fecha", "estado_norm", "observacion"])
+    filas = []
+    for id_nad, nombre in sorted(nombres.items(), key=lambda par: par[1].lower()):
+        propias = marcas[marcas["id_nadador"] == id_nad] if not marcas.empty else marcas
+        tomas = int(propias["fecha"].nunique()) if not propias.empty else 0
+        completas = int((propias["estado_norm"] == "Completa").sum()) if tomas else 0
+        parciales = int((propias["estado_norm"] == "Parcial").sum()) if tomas else 0
+        ausencias = int((propias["estado_norm"] == "Ausente").sum()) if tomas else 0
+        porcentaje = round(100 * (completas + parciales) / tomas, 1) if tomas else None
+        filas.append({
+            "Nadador": nombre,
+            "Grupo": grupos.get(id_nad, ""),
+            "Tomas": tomas,
+            "Completa": completas,
+            "Parcial": parciales,
+            "Ausencia": ausencias,
+            "Asistencia %": porcentaje,
+        })
+    resumen = pd.DataFrame(filas, columns=columnas)
+    if not resumen.empty:
+        resumen = resumen.sort_values(
+            by=["Asistencia %", "Nadador"], ascending=[True, True], na_position="last"
+        ).reset_index(drop=True)
+    if marcas.empty:
+        detalle = pd.DataFrame(columns=detalle_cols)
+    else:
+        detalle = pd.DataFrame({
+            "Fecha": marcas["fecha"].map(_fecha_corta),
+            "Nadador": marcas["id_nadador"].map(nombres),
+            "Grupo": marcas["id_nadador"].map(grupos),
+            "Estado": marcas["estado_norm"],
+            "Observación": marcas["observacion"].map(_texto_limpio) if "observacion" in marcas.columns else "",
+            "_orden": marcas["fecha"].map(parse_fecha_nacimiento),
+        })
+        detalle = detalle.sort_values(by=["_orden", "Nadador"], na_position="last").drop(columns=["_orden"])
+        detalle = detalle.reset_index(drop=True)
+    return resumen, detalle
+
+
+def excel_asistencia_mes(resumen, detalle):
+    """Libro con el resumen del mes y el detalle de cada lista."""
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        resumen.to_excel(writer, index=False, sheet_name="Resumen")
+        detalle.to_excel(writer, index=False, sheet_name="Detalle")
+    return buffer.getvalue()
 
 
 def parse_fecha_nacimiento(valor):
@@ -1088,7 +1205,62 @@ def mostrar_dashboard():
                 nadadores_del_grupo = roster[roster['grupo'].isin(grupos_asignados)]
             else:
                 nadadores_del_grupo = roster[roster['grupo'] == grupo_seleccionado]
-            
+
+        st.subheader("Asistencia del mes")
+        st.caption("El porcentaje usa solo los días en que se guardó la lista de ese nadador. Completa y parcial cuentan como asistencia. Un día sin toma no entra en la cuenta.")
+        hoy_asist = datetime.now()
+        col_mes, col_anio = st.columns(2)
+        with col_mes:
+            mes_asist = st.selectbox(
+                "Mes",
+                list(range(1, 13)),
+                index=hoy_asist.month - 1,
+                format_func=lambda m: MESES[m - 1],
+                key="dash_asist_mes",
+            )
+        with col_anio:
+            anio_asist = st.selectbox(
+                "Año",
+                [hoy_asist.year, hoy_asist.year - 1],
+                key="dash_asist_anio",
+            )
+        inicio_asist = date(anio_asist, mes_asist, 1)
+        fin_asist = date(anio_asist + 1, 1, 1) if mes_asist == 12 else date(anio_asist, mes_asist + 1, 1)
+        marcas_mes = leer_asistencias_entre(inicio_asist, fin_asist)
+        resumen_asist, detalle_asist = resumen_asistencia_mes(marcas_mes, nadadores_del_grupo)
+        con_toma = resumen_asist[resumen_asist["Tomas"] > 0] if not resumen_asist.empty else resumen_asist
+        dias_lista = int(detalle_asist["Fecha"].nunique()) if not detalle_asist.empty else 0
+        promedio_asist = round(float(con_toma["Asistencia %"].mean()), 1) if not con_toma.empty else None
+        m1, m2, m3 = st.columns(3)
+        m1.metric(
+            "Días con lista del grupo" if grupo_seleccionado not in (None, "", "Todos") else "Días con alguna lista",
+            dias_lista,
+        )
+        m2.metric("Nadadores en una lista", int(len(con_toma)))
+        m3.metric(
+            "Asistencia media",
+            "—" if promedio_asist is None else f"{promedio_asist:.1f} %".replace(".", ","),
+        )
+        if resumen_asist.empty:
+            st.info("No hay nadadores activos en este grupo.")
+        else:
+            if con_toma.empty:
+                st.info(f"En {MESES[mes_asist - 1]} {anio_asist} no hay una lista guardada para este grupo.")
+            vista_asist = resumen_asist.copy()
+            vista_asist["Asistencia %"] = vista_asist["Asistencia %"].map(
+                lambda v: "" if v is None or pd.isna(v) else f"{float(v):.1f} %".replace(".", ",")
+            )
+            st.dataframe(vista_asist, use_container_width=True, hide_index=True)
+            grupo_archivo = _texto_limpio(grupo_seleccionado) or "club"
+            st.download_button(
+                "Descargar mes en Excel",
+                data=excel_asistencia_mes(resumen_asist, detalle_asist),
+                file_name=f"Asistencia_{MESES[mes_asist - 1]}_{anio_asist}_{grupo_archivo}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="descargar_asistencia_mes",
+            )
+
+        st.markdown("---")
         st.subheader("Resumen de Marcas del Grupo")
         resumen_data = []
         for _, nad in nadadores_del_grupo.iterrows():
@@ -1374,7 +1546,7 @@ def mostrar_dashboard():
         st.error("Rol no reconocido o cuenta pendiente.")
 
 def mostrar_asistencia():
-    """Muestra la página de Asistencia. Entrenador edita; Directiva/Master solo ven."""
+    """Muestra la página de Asistencia. Master y entrenador editan; la directiva solo ve."""
     st.header("Registro de Asistencia 🗓️")
 
     rol = st.session_state.user_role
@@ -1382,9 +1554,9 @@ def mostrar_asistencia():
         st.warning("Esta sección no está disponible para tu perfil.")
         return
 
-    solo_lectura = rol in ['Directiva', 'Master']
+    solo_lectura = rol == 'Directiva'
     if solo_lectura:
-        st.info("👁️ **Modo vista** — solo los entrenadores pueden registrar la asistencia.")
+        st.info("👁️ **Modo vista** — el master y los entrenadores registran la asistencia.")
 
     user_info = st.session_state.user_info
     roster = filtrar_nadadores_activos(st.session_state.nadadores_df)
