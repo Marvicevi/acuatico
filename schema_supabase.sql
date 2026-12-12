@@ -4,7 +4,7 @@
 -- Para quitar la columna del año en la base que ya está en uso, ejecuta migracion_quitar_anio_nacimiento.sql.
 --
 -- BORRADO PREVIO PARA EVITAR ERRORES (CASCADE borra las tablas que dependen de ellos)
-DROP TABLE IF EXISTS asistencias, tiempos, nadadores, grupos, marcas_minimas, usuarios, incidencias_clase, tests, resultados_test, datos_fisicos, tiempos_entrenamiento CASCADE;
+DROP TABLE IF EXISTS cuentas_fichas, asistencias, tiempos, nadadores, grupos, marcas_minimas, usuarios, incidencias_clase, tests, resultados_test, datos_fisicos, tiempos_entrenamiento CASCADE;
 DROP TYPE IF EXISTS tipo_rol, tipo_sexo, tipo_estilo, tipo_categoria CASCADE;
 
 -- ==========================================
@@ -63,6 +63,12 @@ CREATE TABLE grupos (
 ALTER TABLE usuarios
     ADD CONSTRAINT usuarios_id_nadador_fkey
     FOREIGN KEY (id_nadador) REFERENCES nadadores(id) ON DELETE SET NULL;
+
+CREATE TABLE cuentas_fichas (
+    id_usuario INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+    id_nadador INTEGER NOT NULL REFERENCES nadadores(id) ON DELETE CASCADE,
+    PRIMARY KEY (id_usuario, id_nadador)
+);
 
 -- 3. Tabla de Tiempos
 CREATE TABLE tiempos (

@@ -1238,17 +1238,63 @@ def _recargar_tabla(tabla, estado, columnas):
         return
 
 
-def ficha_de_la_cuenta():
-    """Ficha ligada a la sesión. Sin vínculo, no hay nadador que mostrar."""
+def leer_cuentas_fichas():
+    """Vínculos de un correo con varios nadadores. Si la tabla aún no existe, queda vacía."""
+    vacio = pd.DataFrame(columns=["id_usuario", "id_nadador"])
+    supabase = init_connection()
+    if supabase is None:
+        return st.session_state.get("cuentas_fichas_df", vacio)
+    try:
+        data = supabase.table("cuentas_fichas").select("id_usuario,id_nadador").execute().data or []
+        tabla = pd.DataFrame(data) if data else vacio
+    except Exception:
+        tabla = vacio
+    st.session_state.cuentas_fichas_df = tabla
+    return tabla
+
+
+def ids_vinculados(id_usuario, id_principal, tabla):
+    """La ficha principal y las que se agregaron después a la misma cuenta."""
+    ids = []
+    principal = _anio_entero(id_principal)
+    if principal is not None:
+        ids.append(principal)
+    if isinstance(tabla, pd.DataFrame) and not tabla.empty and "id_usuario" in tabla.columns and "id_nadador" in tabla.columns:
+        usuario = _anio_entero(id_usuario)
+        if usuario is not None:
+            propias = tabla[tabla["id_usuario"].map(_anio_entero) == usuario]
+            for valor in propias["id_nadador"]:
+                clave = _anio_entero(valor)
+                if clave is not None and clave not in ids:
+                    ids.append(clave)
+    return ids
+
+
+def fichas_de_la_cuenta():
+    """Fichas que esta sesión puede ver. Ninguna otra entra en la lista."""
     info = st.session_state.user_info if isinstance(st.session_state.user_info, dict) else {}
-    id_nad = _anio_entero(info.get("id_nadador"))
     fichas = st.session_state.nadadores_df
-    if id_nad is None or fichas is None or getattr(fichas, "empty", True) or "id_nadador" not in fichas.columns:
-        return None
-    match = fichas[fichas["id_nadador"].map(_anio_entero) == id_nad]
-    if match.empty:
-        return None
-    return match.iloc[0]
+    if fichas is None or getattr(fichas, "empty", True) or "id_nadador" not in fichas.columns:
+        return pd.DataFrame()
+    ids = ids_vinculados(info.get("id_usuario"), info.get("id_nadador"), leer_cuentas_fichas())
+    if not ids:
+        return fichas.iloc[0:0]
+    orden = {clave: posicion for posicion, clave in enumerate(ids)}
+    propias = fichas[fichas["id_nadador"].map(_anio_entero).isin(ids)].copy()
+    propias["_orden"] = propias["id_nadador"].map(lambda valor: orden.get(_anio_entero(valor), 99))
+    return propias.sort_values("_orden").drop(columns=["_orden"])
+
+
+def anotar_ficha_en_cuenta(supabase, id_usuario, id_nadador):
+    """Suma una ficha al correo. Si la tabla nueva no existe, avisa y no borra el vínculo anterior."""
+    try:
+        supabase.table("cuentas_fichas").upsert(
+            {"id_usuario": int(id_usuario), "id_nadador": int(id_nadador)},
+            on_conflict="id_usuario,id_nadador",
+        ).execute()
+        return True, ""
+    except Exception as e:
+        return False, str(e)
 
 
 # --- Definición de las Páginas como Funciones ---
@@ -1701,12 +1747,27 @@ def _tiempos_y_tests_de_uno(id_nadador):
 
 
 def mostrar_ficha_propia():
-    """La ficha del nadador ligado a esta cuenta. El nadador y su familia entran con el mismo correo."""
-    ficha = ficha_de_la_cuenta()
-    if ficha is None:
+    """Las fichas ligadas a este correo. El nadador y su familia entran juntos y eligen a quién miran."""
+    fichas = fichas_de_la_cuenta()
+    if fichas.empty:
         st.header("Ficha de tu nadador")
         st.warning("Esta cuenta todavía no está vinculada a un nadador. El master tiene que asignar la ficha en Admin Usuarios.")
         return
+
+    if len(fichas) > 1:
+        opciones = {}
+        for _, row in fichas.iterrows():
+            grupo = _texto_limpio(row.get("grupo"))
+            etiqueta = _texto_limpio(row.get("nombre")) or "Nadador"
+            if grupo:
+                etiqueta = f"{etiqueta} · {grupo}"
+            opciones[etiqueta] = _anio_entero(row.get("id_nadador"))
+        elegida = st.selectbox("Nadador de esta cuenta", list(opciones), key="nadador_familia")
+        ficha = fichas[fichas["id_nadador"].map(_anio_entero) == opciones[elegida]].iloc[0]
+        st.caption("Solo lectura. Este correo ve a los nadadores de la familia. Elige a quién quieres mirar.")
+    else:
+        ficha = fichas.iloc[0]
+        st.caption("Solo lectura. Con este correo se ve únicamente a este nadador.")
 
     refrescar_tiempos()
     _recargar_tabla("datos_fisicos", "datos_fisicos_df", ["id", "id_nadador", "fecha", "estatura_cm", "peso_kg", "envergadura_cm", "talla_sentado_cm", "porc_grasa", "observaciones"])
@@ -1732,7 +1793,6 @@ def mostrar_ficha_propia():
         "Sexo": sexo,
     }
     st.dataframe(pd.DataFrame([datos]), use_container_width=True, hide_index=True)
-    st.caption("Solo lectura. Con este correo se ve únicamente a este nadador.")
 
     tab_ev, tab_as, tab_med, tab_ti = st.tabs(["Evolución", "Asistencia", "Medidas", "Tiempos y tests"])
     with tab_ev:
@@ -2914,7 +2974,7 @@ def panel_master():
             etiquetas_fichas[f"{ficha.get('nombre')} ({ficha.get('grupo') or 'sin grupo'}){marca}"] = id_ficha
 
     with st.expander("➕ Crear Nueva Cuenta", expanded=True):
-        st.caption("La contraseña que escribas es temporal. En el primer ingreso hay que cambiarla. Para una familia, crea una cuenta Nadador con el correo que te den y elige la ficha: con ese correo ven solo a ese nadador.")
+        st.caption("La contraseña que escribas es temporal. En el primer ingreso hay que cambiarla. Para una familia, crea una cuenta Nadador con su correo y la primera ficha. Después puedes sumar a los otros hijos a ese mismo correo.")
         with st.form("form_crear_usuario"):
             c1, c2 = st.columns(2)
             with c1:
@@ -2978,6 +3038,14 @@ def panel_master():
                                     if "id" in u_df.columns:
                                         u_df = u_df.rename(columns={"id": "id_usuario"})
                                     st.session_state.usuarios_df = u_df
+                                if nuevo_rol == "Nadador" and "id_nadador" in pendiente:
+                                    creada = u_df[u_df["email"].astype(str).str.strip().str.lower() == correo] if fresco else pd.DataFrame()
+                                    if not creada.empty:
+                                        ok_vinculo, error_vinculo = anotar_ficha_en_cuenta(
+                                            supabase, creada.iloc[0]["id_usuario"], pendiente["id_nadador"]
+                                        )
+                                        if not ok_vinculo and "cuentas_fichas" in error_vinculo:
+                                            st.warning("La cuenta ve a ese nadador. Para sumar hermanos hace falta la tabla de vínculos.")
                                 st.success(f"¡Cuenta para {nuevo_nombre} creada! Envíale el correo y la contraseña temporal. Al entrar por primera vez tendrá que cambiarla.")
                             except Exception as e: st.error(f"Error BD: {e}")
                         else:
@@ -2986,51 +3054,127 @@ def panel_master():
                     st.error("Completa todos los campos.")
 
     st.markdown("---")
-    st.subheader("Vincular una cuenta que ya existe")
-    st.write("La cuenta de nadador queda ligada a una sola ficha. Con ese correo se ve solo a ese nadador.")
+    st.subheader("Agregar otro nadador al mismo correo")
+    st.write("Sirve para una familia. El correo sigue siendo uno y, al entrar, eligen a cuál de sus nadadores miran.")
     cuentas_nad = st.session_state.usuarios_df
     if "rol" in cuentas_nad.columns:
         cuentas_nad = cuentas_nad[cuentas_nad["rol"] == "Nadador"]
     else:
         cuentas_nad = cuentas_nad.iloc[0:0]
     if cuentas_nad.empty or not etiquetas_fichas:
-        st.info("Cuando exista una cuenta con rol Nadador y al menos una ficha, podrás vincularlas aquí.")
+        st.info("Cuando exista una cuenta con rol Nadador y al menos una ficha, podrás sumar nadadores aquí.")
     else:
         opciones_cuentas = [
             f"{row.get('nombre')} · {row.get('email')}"
             for _, row in cuentas_nad.iterrows()
         ]
         cuenta_sel = st.selectbox("Cuenta", opciones_cuentas, key="vincular_cuenta")
-        ficha_sel = st.selectbox("Ficha", list(etiquetas_fichas), key="vincular_ficha")
-        if st.button("Guardar vínculo", type="primary"):
+        ficha_sel = st.selectbox("Nadador que se suma", list(etiquetas_fichas), key="vincular_ficha")
+        if st.button("Agregar a esta cuenta", type="primary"):
             fila_cuenta = cuentas_nad.iloc[opciones_cuentas.index(cuenta_sel)]
             supabase = init_connection()
             if supabase:
                 try:
-                    supabase.table("usuarios").update(
-                        {"id_nadador": int(etiquetas_fichas[ficha_sel])}
-                    ).eq("id", int(fila_cuenta["id_usuario"])).execute()
+                    id_usuario = int(fila_cuenta["id_usuario"])
+                    id_ficha = int(etiquetas_fichas[ficha_sel])
+                    ok_vinculo, error_vinculo = anotar_ficha_en_cuenta(supabase, id_usuario, id_ficha)
+                    if not ok_vinculo:
+                        raise RuntimeError(error_vinculo)
+                    if _anio_entero(fila_cuenta.get("id_nadador")) is None:
+                        supabase.table("usuarios").update({"id_nadador": id_ficha}).eq("id", id_usuario).execute()
                     fresco = supabase.table("usuarios").select("*").execute().data
                     if fresco:
                         u_df = pd.DataFrame(fresco)
                         if "id" in u_df.columns:
                             u_df = u_df.rename(columns={"id": "id_usuario"})
                         st.session_state.usuarios_df = u_df
-                    st.success("La cuenta quedó vinculada a esa ficha.")
+                    leer_cuentas_fichas()
+                    st.success("Ese nadador quedó en el mismo correo.")
                 except Exception as e:
-                    st.error(f"No se pudo vincular. Si la columna no existe, ejecuta migracion_activo_y_cuenta.sql. Detalle: {e}")
+                    st.error(f"No se pudo agregar. Si falta la tabla de vínculos, ejecuta migracion_cuentas_fichas.sql. Detalle: {e}")
             else:
                 st.info("Prototipo local: el vínculo no se guarda en Supabase.")
+
+        st.markdown("---")
+        st.subheader("Dar un correo propio")
+        st.write("Cuando un nadador que comparte el correo familiar quiera el suyo, se crea otra cuenta y sale de la familiar. Los demás hijos siguen en el correo de antes.")
+        cuenta_propia = st.selectbox("Cuenta familiar", opciones_cuentas, key="separar_cuenta")
+        fila_propia = cuentas_nad.iloc[opciones_cuentas.index(cuenta_propia)]
+        tabla_vinculos = leer_cuentas_fichas()
+        ids_familia = ids_vinculados(fila_propia.get("id_usuario"), fila_propia.get("id_nadador"), tabla_vinculos)
+        nombres_fichas = fichas_por_id(st.session_state.nadadores_df)
+        opciones_separar = {
+            nombres_fichas.get(clave, f"Ficha {clave}"): clave for clave in ids_familia if nombres_fichas.get(clave)
+        }
+        if not opciones_separar:
+            st.caption("Esta cuenta todavía no tiene un nadador para separar.")
+        else:
+            with st.form("form_correo_propio"):
+                ficha_propia = st.selectbox("Nadador que se separa", list(opciones_separar))
+                correo_propio = st.text_input("Correo nuevo")
+                clave_propia = st.text_input("Contraseña temporal", type="password")
+                if st.form_submit_button("Crear correo propio"):
+                    correo_nuevo = correo_propio.strip().lower()
+                    correos_actuales = st.session_state.usuarios_df["email"].astype(str).str.strip().str.lower()
+                    if not correo_nuevo or not clave_propia:
+                        st.error("Escribe el correo nuevo y una contraseña temporal.")
+                    elif correo_nuevo in correos_actuales.values:
+                        st.error("Ese correo ya tiene una cuenta.")
+                    else:
+                        supabase = init_connection()
+                        if supabase:
+                            try:
+                                id_familia = int(fila_propia["id_usuario"])
+                                id_ficha = int(opciones_separar[ficha_propia])
+                                supabase.table("usuarios").insert({
+                                    "nombre": nombres_fichas.get(id_ficha, ficha_propia),
+                                    "email": correo_nuevo,
+                                    "clave": clave_propia,
+                                    "rol": "Nadador",
+                                    "validado": True,
+                                    "grupos_asignados": [],
+                                    "id_nadador": id_ficha,
+                                    "debe_cambiar_clave": True,
+                                }).execute()
+                                fresco = supabase.table("usuarios").select("*").execute().data or []
+                                u_df = pd.DataFrame(fresco)
+                                if "id" in u_df.columns:
+                                    u_df = u_df.rename(columns={"id": "id_usuario"})
+                                nueva = u_df[u_df["email"].astype(str).str.strip().str.lower() == correo_nuevo]
+                                if not nueva.empty:
+                                    anotar_ficha_en_cuenta(supabase, nueva.iloc[0]["id_usuario"], id_ficha)
+                                supabase.table("cuentas_fichas").delete().eq("id_usuario", id_familia).eq("id_nadador", id_ficha).execute()
+                                restantes = [clave for clave in ids_familia if clave != id_ficha]
+                                if _anio_entero(fila_propia.get("id_nadador")) == id_ficha:
+                                    supabase.table("usuarios").update(
+                                        {"id_nadador": restantes[0] if restantes else None}
+                                    ).eq("id", id_familia).execute()
+                                    fresco = supabase.table("usuarios").select("*").execute().data or []
+                                    u_df = pd.DataFrame(fresco)
+                                    if "id" in u_df.columns:
+                                        u_df = u_df.rename(columns={"id": "id_usuario"})
+                                st.session_state.usuarios_df = u_df
+                                leer_cuentas_fichas()
+                                st.success("El nadador quedó con su correo. En el primer ingreso tiene que cambiar la contraseña temporal.")
+                            except Exception as e:
+                                st.error(f"No se pudo separar. Detalle: {e}")
+                        else:
+                            st.info("Prototipo local: el correo propio no se guarda en Supabase.")
 
     st.markdown("---")
     st.subheader("Directorio de Usuarios Activos")
     directorio = st.session_state.usuarios_df.copy()
     try:
-        if "id_nadador" in directorio.columns:
-            nombres = fichas_por_id(st.session_state.nadadores_df)
-            directorio["ficha"] = [
-                nombres.get(_anio_entero(valor)) for valor in directorio["id_nadador"]
-            ]
+        nombres = fichas_por_id(st.session_state.nadadores_df)
+        tabla_dir = leer_cuentas_fichas()
+        directorio["ficha"] = [
+            ", ".join(
+                nombre for nombre in (
+                    nombres.get(clave) for clave in ids_vinculados(row.get("id_usuario"), row.get("id_nadador"), tabla_dir)
+                ) if nombre
+            )
+            for _, row in directorio.iterrows()
+        ]
     except Exception:
         directorio["ficha"] = ""
     columnas_dir = [c for c in ["id_usuario", "nombre", "email", "rol", "ficha"] if c in directorio.columns]
