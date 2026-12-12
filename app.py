@@ -1175,10 +1175,53 @@ def cargar_datos():
         pd.DataFrame({"id": list(range(1, len(GRUPOS_INICIALES) + 1)), "nombre": GRUPOS_INICIALES}),
     )
 
+
+def _normalizar_tiempos(df):
+    """Deja id_nadador, tiempo_formateado y segundos_totales con los nombres que usa el dashboard."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=['id', 'id_nadador', 'fecha', 'lugar', 'estilo', 'tiempo_formateado', 'segundos_totales', 'tipo_piscina'])
+    df = df.copy()
+    renombres = {}
+    if 'nadador_id' in df.columns and 'id_nadador' not in df.columns:
+        renombres['nadador_id'] = 'id_nadador'
+    if 'tiempo' in df.columns and 'tiempo_formateado' not in df.columns:
+        renombres['tiempo'] = 'tiempo_formateado'
+    if 'segundos' in df.columns and 'segundos_totales' not in df.columns:
+        renombres['segundos'] = 'segundos_totales'
+    if renombres:
+        df = df.rename(columns=renombres)
+    return df
+
+
+def refrescar_tiempos():
+    """Vuelve a leer los tiempos guardados para que una prueba nueva entre en la telaraña."""
+    supabase = init_connection()
+    if supabase is None:
+        return
+    try:
+        data = supabase.table("tiempos").select("*").execute().data or []
+    except Exception:
+        return
+    st.session_state.tiempos_df = _normalizar_tiempos(pd.DataFrame(data) if data else pd.DataFrame())
+
+
+def tiempos_del_nadador(id_nadador):
+    """Tiempos de competencia de una ficha, comparando el id aunque venga como texto o número."""
+    tiempos = st.session_state.tiempos_df
+    if tiempos is None or tiempos.empty:
+        return pd.DataFrame(columns=['id_nadador', 'fecha', 'lugar', 'estilo', 'tiempo_formateado', 'segundos_totales', 'tipo_piscina'])
+    col = 'id_nadador' if 'id_nadador' in tiempos.columns else 'id'
+    clave = _anio_entero(id_nadador)
+    if clave is None:
+        return tiempos.iloc[0:0]
+    return tiempos[tiempos[col].map(_anio_entero) == clave].copy()
+
+
 # --- Definición de las Páginas como Funciones ---
 
 def mostrar_dashboard():
     """Muestra el contenido de la página Dashboard."""
+    refrescar_tiempos()
     if st.session_state.user_role in ['Entrenador', 'Directiva', 'Master']:
         if st.session_state.user_role == 'Directiva':
             st.header("Vista Directiva (Solo Lectura) 👁️")
@@ -1209,9 +1252,8 @@ def mostrar_dashboard():
         st.subheader("Resumen de Marcas del Grupo")
         resumen_data = []
         for _, nad in nadadores_del_grupo.iterrows():
-            _id_col = 'id_nadador' if 'id_nadador' in st.session_state.tiempos_df.columns else 'id'
             _id_nad = nad.get('id_nadador', nad.get('id', None))
-            tiempos_nad = st.session_state.tiempos_df[st.session_state.tiempos_df[_id_col] == _id_nad] if pd.notna(_id_nad) else st.session_state.tiempos_df.iloc[0:0]
+            tiempos_nad = tiempos_del_nadador(_id_nad)
             _sec = 'segundos_totales' if 'segundos_totales' in tiempos_nad.columns else 'segundos'
             mejores = tiempos_nad.groupby('estilo')[_sec].min().to_dict() if not tiempos_nad.empty else {}
             resumen_data.append({
@@ -1230,8 +1272,7 @@ def mostrar_dashboard():
             nadador_row = nadadores_del_grupo[nadadores_del_grupo['nombre'] == nadador_seleccionado].iloc[0]
             id_nadador = nadador_row.get('id_nadador', nadador_row.get('id', None))
             cat_actual = nadador_row['categoria'] if pd.notna(nadador_row['categoria']) else ""
-            _id_col_t = 'id_nadador' if 'id_nadador' in st.session_state.tiempos_df.columns else 'id'
-            tiempos_nadador = st.session_state.tiempos_df[st.session_state.tiempos_df[_id_col_t] == id_nadador] if pd.notna(id_nadador) else st.session_state.tiempos_df.iloc[0:0]
+            tiempos_nadador = tiempos_del_nadador(id_nadador)
             
             col1, col2 = st.columns([1.2, 1])
             with col1:
@@ -1864,6 +1905,7 @@ def registrar_tiempos():
                                     "tiempo_formateado": tiempo_input,
                                     "segundos_totales": secs, "tipo_piscina": tipo_piscina
                                 }).execute()
+                                refrescar_tiempos()
                                 st.success(f"✅ Guardado: {tiempo_input} ({secs}s)")
                             except Exception as e:
                                 st.error(f"Error BD: {e}")
@@ -1904,6 +1946,7 @@ def registrar_tiempos():
                             if sb:
                                 try:
                                     sb.table("tiempos").insert(df_ins.to_dict('records')).execute()
+                                    refrescar_tiempos()
                                     st.success(f"✅ {len(df_ins)} tiempos de competencia registrados.")
                                     st.balloons()
                                 except Exception as e: st.error(f"❌ Error BD: {e}")
