@@ -1287,43 +1287,45 @@ def mostrar_dashboard():
                 # Encontrar el mejor tiempo actual del nadador (en segundos)
                 _sec2 = 'segundos_totales' if 'segundos_totales' in tiempos_nadador.columns else 'segundos'
                 mejores_tiempos = tiempos_nadador.groupby('estilo')[_sec2].min().to_dict() if not tiempos_nadador.empty else {}
-                categorias_estilos = list(set([e for cat in marcas_obj.values() for e in cat.keys()])) 
-                if not categorias_estilos: categorias_estilos = ['50m Libre']
-                
-                # Determinar categoría top automáticamente (la menor de la lista)
-                estilo_ref = categorias_estilos[0]
-                try: cat_top = min(cats_plot, key=lambda c: marcas_obj[c].get(estilo_ref, 999))
-                except: cat_top = cats_plot[0]
-                
-                def norm(t, est): 
-                    val_obj = marcas_obj.get(cat_top, {}).get(est, 1E-9)
-                    if val_obj == 0: val_obj = 1E-9
-                    return (t / val_obj) * 100 if t > 0 else 180
-                
-                fig = go.Figure()
-                colores = ['#aaaaaa', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b', '#e377c2']
-                
-                # Plotear todas las categorías
-                for i, c in enumerate(cats_plot):
-                    color = colores[i % len(colores)]
-                    vals_c = [norm(marcas_obj[c].get(est, 0), est) for est in categorias_estilos]
-                    es_actual = (c == cat_actual)
-                    fig.add_trace(go.Scatterpolar(r=vals_c, theta=categorias_estilos, name=f'Mínima {c}', 
-                                                  line=dict(color=color, dash='solid' if es_actual else 'dot', width=3 if es_actual else 1)))
-
-                # Plotear tiempos del nadador
-                vals_nadador = [norm(mejores_tiempos.get(est, 0), est) if mejores_tiempos.get(est) else 180 for est in categorias_estilos]
-                if any(mejores_tiempos):
-                    fig.add_trace(go.Scatterpolar(r=vals_nadador, theta=categorias_estilos, fill='toself', name=f'Marca de {nadador_seleccionado}', line=dict(color='#1f77b4', width=3)))
-                
-                fig.update_layout(
-                    polar=dict(radialaxis=dict(visible=True, range=[160, 90])),
-                    showlegend=True, 
-                    title="Análisis contra metas superiores (%)", 
-                    legend=dict(orientation="h", yanchor="top", y=-0.2, xanchor="center", x=0.5),
-                    margin=dict(l=90, r=90, t=40, b=80)
+                categorias_estilos = sorted(
+                    estilo for estilo, segundos in mejores_tiempos.items()
+                    if pd.notna(segundos) and float(segundos) > 0
                 )
-                st.plotly_chart(fig, use_container_width=True)
+                if not categorias_estilos:
+                    st.info("La telaraña muestra solo las pruebas con un tiempo registrado. Este nadador todavía no tiene ninguna.")
+                else:
+                    # Determinar categoría top automáticamente (la menor de la lista)
+                    estilo_ref = categorias_estilos[0]
+                    try: cat_top = min(cats_plot, key=lambda c: marcas_obj[c].get(estilo_ref, 999))
+                    except: cat_top = cats_plot[0]
+
+                    def norm(t, est):
+                        val_obj = marcas_obj.get(cat_top, {}).get(est, 1E-9)
+                        if val_obj == 0: val_obj = 1E-9
+                        return (t / val_obj) * 100 if t > 0 else 180
+
+                    fig = go.Figure()
+                    colores = ['#aaaaaa', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b', '#e377c2']
+
+                    # Cada eje es una prueba que el nadador ya nadó
+                    for i, c in enumerate(cats_plot):
+                        color = colores[i % len(colores)]
+                        vals_c = [norm(marcas_obj[c].get(est, 0), est) for est in categorias_estilos]
+                        es_actual = (c == cat_actual)
+                        fig.add_trace(go.Scatterpolar(r=vals_c, theta=categorias_estilos, name=f'Mínima {c}',
+                                                      line=dict(color=color, dash='solid' if es_actual else 'dot', width=3 if es_actual else 1)))
+
+                    vals_nadador = [norm(mejores_tiempos.get(est, 0), est) for est in categorias_estilos]
+                    fig.add_trace(go.Scatterpolar(r=vals_nadador, theta=categorias_estilos, fill='toself', name=f'Marca de {nadador_seleccionado}', line=dict(color='#1f77b4', width=3)))
+
+                    fig.update_layout(
+                        polar=dict(radialaxis=dict(visible=True, range=[160, 90])),
+                        showlegend=True,
+                        title="Análisis contra metas superiores (%)",
+                        legend=dict(orientation="h", yanchor="top", y=-0.2, xanchor="center", x=0.5),
+                        margin=dict(l=90, r=90, t=40, b=80)
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
 
             # ── Evolución Temporal por Prueba ───────────────────────────────────
             if not tiempos_nadador.empty:
