@@ -54,6 +54,16 @@ def segundos_a_tiempo(secs):
         return str(secs)
 
 
+def torneo_corto(valor, max_len=28):
+    """Recorta el nombre del torneo para el hover, sin ocupar toda la gráfica."""
+    texto = _texto_limpio(valor)
+    if not texto:
+        return "Sin torneo"
+    if len(texto) <= max_len:
+        return texto
+    return texto[: max_len - 1].rstrip() + "…"
+
+
 # (edad desde, edad hasta, categoría). La edad es la cumplida al 31 de diciembre.
 # Juvenil A1 = 14 y Juvenil A2 = 15.
 TRAMOS_CATEGORIA = [
@@ -1447,6 +1457,7 @@ def analisis_de_nadador(nadador_row):
                         'Piscina Larga (50m)': dict(color='#e07b00', symbol='diamond', label='🌊 Larga (50m)'),
                     }
                     _has_tipo = 'tipo_piscina' in _df_est.columns
+                    _tiene_lugar = 'lugar' in _df_est.columns
                     for _tipo_pool, _ps in _POOL_STYLES.items():
                         if _has_tipo:
                             _sub = _df_est[_df_est['tipo_piscina'] == _tipo_pool]
@@ -1454,15 +1465,23 @@ def analisis_de_nadador(nadador_row):
                             _sub = _df_est if _tipo_pool == 'Piscina Corta (25m)' else _df_est.iloc[0:0]
                         if _sub.empty:
                             continue
+                        _torneos = (
+                            _sub['lugar'].map(torneo_corto).tolist()
+                            if _tiene_lugar else ["Sin torneo"] * len(_sub)
+                        )
                         _fig_ev.add_trace(go.Scatter(
                             x=_sub['fecha'], y=_sub[_sec_col_ev],
                             mode='markers',
                             name=_ps['label'],
                             marker=dict(color=_ps['color'], symbol=_ps['symbol'],
                                         size=12, line=dict(width=1.5, color='white')),
-                            customdata=_sub[_tf_col].values,
-                            hovertemplate='<b>%{customdata}</b><br>%{x|%d/%m/%Y}<extra>'
-                                          + _ps['label'] + '</extra>',
+                            customdata=list(zip(_sub[_tf_col].astype(str), _torneos)),
+                            hovertemplate=(
+                                '<b>%{customdata[0]}</b><br>'
+                                '%{x|%d/%m/%Y}<br>'
+                                '%{customdata[1]}'
+                                '<extra>' + _ps['label'] + '</extra>'
+                            ),
                             showlegend=False
                         ))
 
@@ -1575,19 +1594,25 @@ def mostrar_dashboard():
                 nadadores_del_grupo = roster[roster['grupo'] == grupo_seleccionado]
 
         st.subheader("Resumen de Marcas del Grupo")
+        st.caption("Solo la mejor marca de cada prueba, en MM:SS,MS.")
         resumen_data = []
         for _, nad in nadadores_del_grupo.iterrows():
             _id_nad = nad.get('id_nadador', nad.get('id', None))
             tiempos_nad = tiempos_del_nadador(_id_nad)
             _sec = 'segundos_totales' if 'segundos_totales' in tiempos_nad.columns else 'segundos'
-            mejores = tiempos_nad.groupby('estilo')[_sec].min().to_dict() if not tiempos_nad.empty else {}
+            mejores = {}
+            if not tiempos_nad.empty and 'estilo' in tiempos_nad.columns and _sec in tiempos_nad.columns:
+                for estilo, segundos in tiempos_nad.groupby('estilo')[_sec].min().items():
+                    if pd.isna(segundos) or float(segundos) <= 0:
+                        continue
+                    mejores[estilo] = segundos_a_tiempo(segundos)
             resumen_data.append({
-            'Nadador': nad['nombre'], 
-            'Categoría': nad['categoria'], 
-            **{k: v for k, v in mejores.items()}})
-            
+                'Nadador': nad['nombre'],
+                'Categoría': nad['categoria'] if pd.notna(nad.get('categoria')) else '',
+                **mejores,
+            })
 
-        st.dataframe(pd.DataFrame(resumen_data).fillna('-'), use_container_width=True)
+        st.dataframe(pd.DataFrame(resumen_data).fillna('—'), use_container_width=True, hide_index=True)
         
         st.markdown("---")
         st.subheader("Análisis Individual Detallado")
