@@ -1515,37 +1515,79 @@ def analisis_de_nadador(nadador_row):
 
     # ── Bloque de progresión hacia siguiente categoría ───────────────
     SIGUIENTE_CAT = {
+        'Infantil E': 'Infantil D', 'Infantil D': 'Infantil C', 'Infantil C': 'Infantil A',
         'Infantil A': 'Infantil B1', 'Infantil B1': 'Infantil B2',
         'Infantil B2': 'Juvenil A1', 'Juvenil A1': 'Juvenil A2',
-        'Juvenil A2': 'Juvenil B',   'Juvenil B': 'Mayores',
-        'Mayores': None
+        'Juvenil A2': 'Juvenil B', 'Juvenil B': 'Mayores',
+        'Mayores': None,
     }
-    next_cat = SIGUIENTE_CAT.get(cat_actual)
+    next_cat = SIGUIENTE_CAT.get(cat_actual) if cat_actual else None
     _sec2b = 'segundos_totales' if 'segundos_totales' in tiempos_nadador.columns else 'segundos'
     mejores_seg = tiempos_nadador.groupby('estilo')[_sec2b].min().to_dict() if not tiempos_nadador.empty else {}
+    mejores_seg = {
+        estilo: float(segundos)
+        for estilo, segundos in mejores_seg.items()
+        if pd.notna(segundos) and float(segundos) > 0
+    }
 
-    if next_cat and next_cat in marcas_obj_completo and mejores_seg:
-        next_marks = marcas_obj_completo[next_cat]
+    meta_cat = None
+    if next_cat:
+        candidata = next_cat
+        vistas = set()
+        while candidata and candidata not in vistas:
+            if candidata in marcas_obj_completo:
+                meta_cat = candidata
+                break
+            vistas.add(candidata)
+            candidata = SIGUIENTE_CAT.get(candidata)
+    if meta_cat is None and cat_actual in marcas_obj_completo:
+        meta_cat = cat_actual
+
+    if 'Mayor' in str(cat_actual):
+        st.info(f"🏆 **{nadador_seleccionado}** ya está en la categoría máxima (**Mayores**).")
+    elif not cat_actual:
+        st.info(f"**{nadador_seleccionado}** todavía no tiene una categoría FECHIDA asignada.")
+    elif not mejores_seg:
+        st.info(f"**{nadador_seleccionado}** todavía no tiene tiempos registrados para comparar con marcas mínimas.")
+    elif meta_cat is None:
+        st.info(
+            f"**{nadador_seleccionado}** está en **{cat_actual}**, pero todavía no hay "
+            f"marcas mínimas cargadas para esa categoría ni para las siguientes."
+        )
+    else:
+        next_marks = marcas_obj_completo[meta_cat]
         estilos_comunes = [e for e in next_marks if e in mejores_seg]
-        if estilos_comunes:
-            st.markdown(f"### 🎯 ¿Cuánto falta para **{next_cat}**?")
+        if meta_cat != cat_actual:
+            st.markdown(f"### 🎯 ¿Cuánto falta para **{meta_cat}**?")
+        else:
+            st.markdown(f"### 🎯 Marcas mínimas de **{meta_cat}**")
+        if not estilos_comunes:
+            st.info(
+                f"**{nadador_seleccionado}** no tiene tiempos registrados en las pruebas "
+                f"con marcas mínimas de su categoría (**{cat_actual}**)."
+                if meta_cat == cat_actual
+                else
+                f"**{nadador_seleccionado}** no tiene tiempos registrados en las pruebas "
+                f"con marcas mínimas de **{meta_cat}**."
+            )
+        else:
             todos_ok = all(mejores_seg[e] <= next_marks[e] for e in estilos_comunes)
             if todos_ok:
                 diferencias = [next_marks[e] - mejores_seg[e] for e in estilos_comunes]
                 prom = sum(diferencias) / len(diferencias)
                 st.success(
                     f"🎉 **¡Felicitaciones, {nadador_seleccionado}!** "
-                    f"Ya superas **todas** las marcas mínimas de {next_cat}. "
+                    f"Ya superas **todas** las marcas mínimas de {meta_cat}. "
                     f"Estás en promedio **{segundos_a_tiempo(prom)} por encima** de cada marca objetivo."
                 )
             else:
                 cols_prog = st.columns(len(estilos_comunes))
                 for i, estilo in enumerate(estilos_comunes):
                     tiempo_nad = mejores_seg[estilo]
-                    objetivo  = next_marks[estilo]
+                    objetivo = next_marks[estilo]
                     diferencia = tiempo_nad - objetivo
                     with cols_prog[i]:
-                        if diferencia <= 0:  # ya clasificó en este estilo
+                        if diferencia <= 0:
                             st.success(
                                 f"**{estilo}**\n\n"
                                 f"✅ Clasificado\n\n"
@@ -1559,8 +1601,6 @@ def analisis_de_nadador(nadador_row):
                                 f"Tu marca: `{segundos_a_tiempo(tiempo_nad)}`\n\n"
                                 f"Objetivo: `{segundos_a_tiempo(objetivo)}`"
                             )
-    elif not next_cat:
-        st.info(f"🏆 **{nadador_seleccionado}** ya está en la categoría máxima (**Mayores**).")
     # ───────────────────────────────────────────────────────────────────
 
 def mostrar_dashboard():
