@@ -1616,7 +1616,11 @@ def mostrar_dashboard():
         
         st.markdown("---")
         st.subheader("Análisis Individual Detallado")
-        nadador_seleccionado = st.selectbox("Selecciona un nadador en particular:", [""] + nadadores_del_grupo['nombre'].tolist())
+        nombres_analisis = sorted(
+            [n for n in nadadores_del_grupo['nombre'].tolist() if pd.notna(n) and str(n).strip()],
+            key=lambda n: str(n).strip().casefold(),
+        )
+        nadador_seleccionado = st.selectbox("Selecciona un nadador en particular:", [""] + nombres_analisis)
         
         if nadador_seleccionado:
             nadador_row = nadadores_del_grupo[nadadores_del_grupo['nombre'] == nadador_seleccionado].iloc[0]
