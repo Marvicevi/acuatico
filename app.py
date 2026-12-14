@@ -1245,9 +1245,25 @@ def normalizar_estilo_prueba(valor):
     for est in ESTILOS_CATALOGO:
         if texto.casefold() == est.casefold():
             return est
-    limpio = re.sub(r"(?i)\b(\d+)\s*m(?:ts|etros)?\b", r"\1", texto)
+    limpio = texto
+    limpio = re.sub(r"(?i)\bcrol\b|\bcrawl\b|\bfree(?:style)?\b", "Libre", limpio)
+    limpio = re.sub(r"(?i)\bback(?:stroke)?\b", "Espalda", limpio)
+    limpio = re.sub(r"(?i)\bbreast(?:stroke)?\b", "Pecho", limpio)
+    limpio = re.sub(r"(?i)\bfly\b|\bbutterfly\b", "Mariposa", limpio)
+    limpio = re.sub(r"(?i)\b(\d+)\s*m\.?(?:ts|etros)?\b", r"\1", limpio)
     limpio = re.sub(r"(?i)\bcombinado(?:\s*individual)?\b|\(\s*ci\s*\)|\bci\b|\(\s*im\s*\)", "IM", limpio)
     limpio = re.sub(r"\s+", " ", limpio).strip()
+    # "50m. Crol - Mejor de 3..." → 50 Libre
+    m = re.search(
+        r"(?i)\b(50|100|200|400|800|1500)\b.*?\b(Libre|Espalda|Pecho|Mariposa|IM)\b",
+        limpio,
+    )
+    if m:
+        estilo = "IM" if m.group(2).upper() == "IM" else m.group(2).capitalize()
+        candidato = f"{m.group(1)} {estilo}"
+        for est in ESTILOS_CATALOGO:
+            if candidato.casefold() == est.casefold():
+                return est
     for est in ESTILOS_CATALOGO:
         if limpio.casefold().replace(" ", "") == est.casefold().replace(" ", ""):
             return est
@@ -1256,7 +1272,57 @@ def normalizar_estilo_prueba(valor):
     return texto
 
 
+def reparar_pruebas_entrenamiento_en_bd():
+    """Une alias de prueba (50m Crol, textos largos) al catálogo sin borrar registros."""
+    supabase = init_connection()
+    if supabase is None:
+        return
+    tent = st.session_state.get("tiempos_ent_df")
+    if tent is None or getattr(tent, "empty", True) or "prueba" not in tent.columns or "id" not in tent.columns:
+        return
+    for _, fila in tent.iterrows():
+        rid = _anio_entero(fila.get("id"))
+        prueba = _texto_limpio(fila.get("prueba"))
+        if rid is None or not prueba:
+            continue
+        estilo = normalizar_estilo_prueba(prueba)
+        if estilo not in ESTILOS_CATALOGO or estilo.casefold() == prueba.casefold():
+            continue
+        payload = {"prueba": estilo}
+        # Si el texto original trae detalle extra, se conserva en observaciones
+        tiene_detalle = (
+            len(prueba) >= 12
+            or " - " in prueba
+            or "(" in prueba
+            or prueba.casefold() != estilo.casefold()
+        )
+        if tiene_detalle and prueba.casefold() != estilo.casefold():
+            detalle_prev = _texto_limpio(fila.get("observaciones"))
+            # No duplicar el alias corto ya normalizado (ej. "50m. Crol")
+            alias_corto = len(prueba) <= 12 and " - " not in prueba and "(" not in prueba
+            if alias_corto:
+                detalle_nuevo = detalle_prev
+            elif prueba in detalle_prev:
+                detalle_nuevo = detalle_prev
+            elif detalle_prev:
+                detalle_nuevo = f"{prueba}\n{detalle_prev}"
+            else:
+                detalle_nuevo = prueba
+            if detalle_nuevo != detalle_prev:
+                payload["observaciones"] = detalle_nuevo
+        try:
+            supabase.table("tiempos_entrenamiento").update(payload).eq("id", rid).execute()
+        except Exception:
+            continue
+
+
 def refrescar_tiempos_entrenamiento():
+    _recargar_tabla(
+        "tiempos_entrenamiento",
+        "tiempos_ent_df",
+        ["id", "id_nadador", "fecha", "prueba", "tiempo_formateado", "segundos_totales", "serie", "tipo_piscina", "observaciones"],
+    )
+    reparar_pruebas_entrenamiento_en_bd()
     _recargar_tabla(
         "tiempos_entrenamiento",
         "tiempos_ent_df",
@@ -2576,47 +2642,136 @@ def registrar_tiempos():
                                             st.info("Modo local: el cambio no se guarda en Supabase.")
 
         with e3:
+            catalogo_txt = ", ".join(ESTILOS_CATALOGO)
             st.info(
                 "💡 **Pasos:**  \n"
                 "1. Descarga la plantilla — ya tiene los nombres e IDs de los nadadores.  \n"
-                "2. Completa: **fecha, prueba, serie, tipo_piscina, tiempo_formateado, observaciones**.  \n"
-                "3. En **prueba** usa el catálogo (ej. `100 Libre`), no un texto libre distinto cada día.  \n"
-                "4. **No modifiques** las columnas `id_nadador` ni `nombre`."
+                "2. En **prueba** escribe solo el estilo del catálogo (ej. `50 Libre`).  \n"
+                "3. El texto largo (Mejor de 3, antes del test, etc.) va en **detalle_entrenador**.  \n"
+                "4. Completa también: **fecha, serie, tipo_piscina, tiempo_formateado**.  \n"
+                "5. **No modifiques** las columnas `id_nadador` ni `nombre`."
             )
+            st.caption(f"Valores válidos de **prueba**: {catalogo_txt}")
             plantilla_ent = pd.DataFrame({
-                'id_nadador': _nad_df[_id_col].values, 'nombre': _nad_df['nombre'].values,
-                'fecha': '', 'prueba': '', 'serie': 1, 'tipo_piscina': '',
-                'tiempo_formateado': '', 'observaciones': ''
+                "id_nadador": _nad_df[_id_col].values,
+                "nombre": _nad_df["nombre"].values,
+                "fecha": "",
+                "prueba": "",
+                "serie": 1,
+                "tipo_piscina": "Piscina Corta (25m)",
+                "tiempo_formateado": "",
+                "detalle_entrenador": "",
             })
+            if not plantilla_ent.empty:
+                plantilla_ent.loc[0, "fecha"] = datetime.today().strftime("%Y-%m-%d")
+                plantilla_ent.loc[0, "prueba"] = "50 Libre"
+                plantilla_ent.loc[0, "serie"] = 1
+                plantilla_ent.loc[0, "tipo_piscina"] = "Piscina Corta (25m)"
+                plantilla_ent.loc[0, "tiempo_formateado"] = "00:36,50"
+                plantilla_ent.loc[0, "detalle_entrenador"] = (
+                    "Mejor de 3 (antes del test). Borrar esta fila de ejemplo si no corresponde."
+                )
             buf_ent = _io.StringIO()
             plantilla_ent.to_csv(buf_ent, index=False)
-            st.download_button("📥 Descargar Plantilla de Entrenamiento",
-                               buf_ent.getvalue().encode('utf-8'),
-                               "plantilla_tiempos_entrenamiento.csv", "text/csv")
+            st.download_button(
+                "📥 Descargar Plantilla de Entrenamiento",
+                buf_ent.getvalue().encode("utf-8"),
+                "plantilla_tiempos_entrenamiento.csv",
+                "text/csv",
+            )
             st.markdown("---")
-            up_ent = st.file_uploader("Sube tu archivo (CSV o Excel)", type=["csv","xlsx"], key="up_ent")
+            up_ent = st.file_uploader("Sube tu archivo (CSV o Excel)", type=["csv", "xlsx"], key="up_ent")
             if up_ent:
                 try:
-                    df_eu = pd.read_csv(up_ent) if up_ent.name.endswith('.csv') else pd.read_excel(up_ent)
+                    df_eu = pd.read_csv(up_ent) if up_ent.name.endswith(".csv") else pd.read_excel(up_ent)
                     st.dataframe(df_eu, use_container_width=True)
                     if st.button("🚀 Insertar Tiempos de Entrenamiento", type="primary"):
-                        df_eu['segundos_totales'] = df_eu['tiempo_formateado'].apply(convertir_tiempo_a_segundos)
-                        df_ie = df_eu[df_eu['tiempo_formateado'].notna() & (df_eu['tiempo_formateado'].astype(str).str.strip() != '')].copy()
-                        df_ie = df_ie[[c for c in ['id_nadador','fecha','prueba','serie','tipo_piscina','tiempo_formateado','segundos_totales','observaciones'] if c in df_ie.columns]]
-                        if df_ie.empty:
-                            st.warning("⚠️ No hay filas con tiempos para insertar.")
+                        df_work = df_eu.copy()
+                        if "detalle_entrenador" in df_work.columns and "observaciones" not in df_work.columns:
+                            df_work["observaciones"] = df_work["detalle_entrenador"]
+                        elif "detalle_entrenador" in df_work.columns:
+                            detalle = df_work["detalle_entrenador"].fillna("").astype(str)
+                            obs = df_work.get("observaciones", pd.Series([""] * len(df_work))).fillna("").astype(str)
+                            df_work["observaciones"] = [
+                                d.strip() if not o.strip() else (o.strip() if not d.strip() else f"{d.strip()}\n{o.strip()}")
+                                for d, o in zip(detalle, obs)
+                            ]
+                        if "prueba" not in df_work.columns:
+                            st.error("Falta la columna **prueba** en el archivo.")
                         else:
-                            sb = init_connection()
-                            if sb:
-                                try:
-                                    sb.table("tiempos_entrenamiento").insert(df_ie.to_dict('records')).execute()
-                                    refrescar_tiempos_entrenamiento()
-                                    st.success(f"✅ ¡{len(df_ie)} registros cargados! Quedan en el legajo de cada nadador.")
-                                    st.balloons()
-                                    st.rerun()
-                                except Exception as e: st.error(f"❌ Error BD: {e}")
+                            if "observaciones" not in df_work.columns:
+                                df_work["observaciones"] = ""
+                            pruebas_raw = df_work["prueba"].fillna("").astype(str)
+                            df_work["prueba"] = pruebas_raw.map(normalizar_estilo_prueba)
+                            for i, (raw, estilo) in enumerate(zip(pruebas_raw.tolist(), df_work["prueba"].tolist())):
+                                raw_t = _texto_limpio(raw)
+                                estilo_t = _texto_limpio(estilo)
+                                if (
+                                    raw_t
+                                    and estilo_t in ESTILOS_CATALOGO
+                                    and raw_t.casefold() != estilo_t.casefold()
+                                ):
+                                    idx = df_work.index[i]
+                                    obs_act = _texto_limpio(df_work.at[idx, "observaciones"])
+                                    if raw_t not in obs_act:
+                                        df_work.at[idx, "observaciones"] = raw_t if not obs_act else f"{raw_t}\n{obs_act}"
+                            df_work["segundos_totales"] = df_work["tiempo_formateado"].apply(convertir_tiempo_a_segundos)
+                            df_ie = df_work[
+                                df_work["tiempo_formateado"].notna()
+                                & (df_work["tiempo_formateado"].astype(str).str.strip() != "")
+                            ].copy()
+                            if "detalle_entrenador" in df_ie.columns:
+                                df_ie = df_ie[
+                                    ~df_ie["detalle_entrenador"].astype(str).str.contains(
+                                        "Borrar esta fila de ejemplo", case=False, na=False
+                                    )
+                                ]
+                            df_ie = df_ie[
+                                [
+                                    c
+                                    for c in [
+                                        "id_nadador",
+                                        "fecha",
+                                        "prueba",
+                                        "serie",
+                                        "tipo_piscina",
+                                        "tiempo_formateado",
+                                        "segundos_totales",
+                                        "observaciones",
+                                    ]
+                                    if c in df_ie.columns
+                                ]
+                            ]
+                            if df_ie.empty:
+                                st.warning("⚠️ No hay filas con tiempos para insertar.")
                             else:
-                                st.info("💡 Modo Prototipo: sin conexión a Supabase.")
+                                invalidas = sorted({
+                                    _texto_limpio(p)
+                                    for p in df_ie["prueba"]
+                                    if _texto_limpio(p) and _texto_limpio(p) not in ESTILOS_CATALOGO
+                                })
+                                if invalidas:
+                                    st.error(
+                                        "Hay pruebas fuera del catálogo: "
+                                        + ", ".join(invalidas)
+                                        + f". Usa solo: {catalogo_txt}"
+                                    )
+                                else:
+                                    sb = init_connection()
+                                    if sb:
+                                        try:
+                                            sb.table("tiempos_entrenamiento").insert(df_ie.to_dict("records")).execute()
+                                            refrescar_tiempos_entrenamiento()
+                                            st.success(
+                                                f"✅ ¡{len(df_ie)} registros cargados! "
+                                                "La prueba quedó en su columna y el detalle en el texto del entrenador."
+                                            )
+                                            st.balloons()
+                                            st.rerun()
+                                        except Exception as e:
+                                            st.error(f"❌ Error BD: {e}")
+                                    else:
+                                        st.info("💡 Modo Prototipo: sin conexión a Supabase.")
                 except Exception as e:
                     st.error(f"❌ Error al procesar archivo: {e}")
 
