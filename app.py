@@ -2418,7 +2418,12 @@ def registrar_tiempos():
     # PESTAÑA 2 — ENTRENAMIENTO
     # ══════════════════════════════════════════════════════════
     with tab_ent:
-        e1, e2 = st.tabs(["📝 Registro Individual", "📥 Carga Masiva"])
+        st.caption(
+            "La prueba debe ser del catálogo para que el dashboard no cree columnas distintas por cada texto. "
+            "El detalle libre del entrenador va en el bloque de notas. Los tiempos de distintos días de la misma prueba "
+            "quedan en una sola columna; el resumen usa la mejor marca."
+        )
+        e1, e2, e3 = st.tabs(["📝 Registro Individual", "✏️ Editar entrenamiento", "📥 Carga Masiva"])
 
         with e1:
             nad_ent_sel = st.selectbox("Nadador:", nadadores, key="nad_ent")
@@ -2426,12 +2431,16 @@ def registrar_tiempos():
                 ce1, ce2 = st.columns(2)
                 with ce1:
                     fecha_ent  = st.date_input("Fecha", datetime.today(), key="fecha_ent")
-                    prueba_ent = st.text_input("Prueba", placeholder="Ej: 200m Libre, 4×100m Espalda")
+                    prueba_ent = st.selectbox("Prueba", ESTILOS_CATALOGO, key="prueba_ent_nueva")
                     serie_ent  = st.number_input("Nº de serie", min_value=1, max_value=50, value=1)
                 with ce2:
                     tipo_p_ent = st.selectbox("Tipo de Piscina:", ["Piscina Corta (25m)", "Piscina Larga (50m)"], key="tipo_p_ent")
                     tiempo_ent = st.text_input("Tiempo (MM:SS,MS)", placeholder="01:45,30")
-                    obs_ent    = st.text_input("Observaciones", placeholder="Opcional")
+                obs_ent = st.text_area(
+                    "Detalle del entrenador",
+                    placeholder="Texto libre: series, ritmo, observaciones del día, etc.",
+                    key="obs_ent_nueva",
+                )
                 if st.form_submit_button("💾 Guardar Tiempo de Entrenamiento", type="primary"):
                     if prueba_ent and tiempo_ent:
                         secs_ent   = convertir_tiempo_a_segundos(tiempo_ent)
@@ -2471,11 +2480,108 @@ def registrar_tiempos():
                         st.dataframe(hist_e[cols_h].sort_values('fecha', ascending=False), use_container_width=True, hide_index=True)
 
         with e2:
+            st.write(
+                "Corrige un tiempo ya guardado: unifica el nombre de la prueba con el catálogo "
+                "y agrega el detalle libre del entrenador. No se editan tiempos de competencia ni de tests."
+            )
+            refrescar_tiempos_entrenamiento()
+            tent_edit = st.session_state.get("tiempos_ent_df", pd.DataFrame())
+            if tent_edit is None or tent_edit.empty:
+                st.info("Todavía no hay tiempos de entrenamiento para editar.")
+            else:
+                nad_edit_sel = st.selectbox("Nadador:", nadadores, key="nad_ent_edit")
+                nr_edit = _nad_df[_nad_df["nombre"] == nad_edit_sel]
+                id_edit = int(nr_edit.iloc[0][_id_col]) if not nr_edit.empty else None
+                hist_edit = filas_del_nadador(tent_edit, id_edit) if id_edit is not None else tent_edit.iloc[0:0]
+                if hist_edit.empty:
+                    st.info("Este nadador todavía no tiene tiempos de entrenamiento.")
+                else:
+                    hist_edit = hist_edit.copy()
+                    if "id" not in hist_edit.columns:
+                        st.error("Falta el id del registro. No se puede editar.")
+                    else:
+                        hist_edit = hist_edit.sort_values("fecha", ascending=False)
+                        etiquetas = {}
+                        for _, fila in hist_edit.iterrows():
+                            rid = _anio_entero(fila.get("id"))
+                            if rid is None:
+                                continue
+                            fecha_txt = _fecha_corta(fila.get("fecha"))
+                            prueba_txt = _texto_limpio(fila.get("prueba")) or "Prueba"
+                            tiempo_txt = _texto_limpio(fila.get("tiempo_formateado")) or "—"
+                            etiquetas[f"{fecha_txt} · {prueba_txt} · {tiempo_txt}"] = rid
+                        if not etiquetas:
+                            st.info("No hay registros editables.")
+                        else:
+                            elegido = st.selectbox("Registro a editar", list(etiquetas), key="reg_ent_edit")
+                            fila_act = hist_edit[hist_edit["id"].map(_anio_entero) == etiquetas[elegido]].iloc[0]
+                            prueba_actual = normalizar_estilo_prueba(fila_act.get("prueba"))
+                            if prueba_actual not in ESTILOS_CATALOGO:
+                                prueba_actual = ESTILOS_CATALOGO[0]
+                            idx_prueba = ESTILOS_CATALOGO.index(prueba_actual)
+                            piscina_actual = _texto_limpio(fila_act.get("tipo_piscina")) or "Piscina Corta (25m)"
+                            opciones_piscina = ["Piscina Corta (25m)", "Piscina Larga (50m)"]
+                            idx_piscina = opciones_piscina.index(piscina_actual) if piscina_actual in opciones_piscina else 0
+                            fecha_actual = parse_fecha_nacimiento(fila_act.get("fecha"))
+                            if not fecha_actual or fecha_actual == "invalid":
+                                fecha_actual = datetime.today().date()
+                            with st.form("form_editar_entrenamiento"):
+                                c_ed1, c_ed2 = st.columns(2)
+                                with c_ed1:
+                                    fecha_ed = st.date_input("Fecha", value=fecha_actual, key="fecha_ent_edit")
+                                    prueba_ed = st.selectbox("Prueba", ESTILOS_CATALOGO, index=idx_prueba, key="prueba_ent_edit")
+                                    serie_ed = st.number_input(
+                                        "Nº de serie",
+                                        min_value=1,
+                                        max_value=50,
+                                        value=max(1, int(fila_act.get("serie") or 1)),
+                                        key="serie_ent_edit",
+                                    )
+                                with c_ed2:
+                                    tipo_ed = st.selectbox("Tipo de Piscina:", opciones_piscina, index=idx_piscina, key="tipo_ent_edit")
+                                    tiempo_ed = st.text_input(
+                                        "Tiempo (MM:SS,MS)",
+                                        value=_texto_limpio(fila_act.get("tiempo_formateado")),
+                                        key="tiempo_ent_edit",
+                                    )
+                                detalle_ed = st.text_area(
+                                    "Detalle del entrenador",
+                                    value=_texto_limpio(fila_act.get("observaciones")),
+                                    placeholder="Texto libre: cómo se nadó, series, correcciones, contexto del día…",
+                                    key="obs_ent_edit",
+                                )
+                                if st.form_submit_button("Guardar cambios", type="primary"):
+                                    if not tiempo_ed.strip():
+                                        st.error("El tiempo no puede quedar vacío.")
+                                    else:
+                                        secs_ed = convertir_tiempo_a_segundos(tiempo_ed)
+                                        sb_ed = init_connection()
+                                        if sb_ed:
+                                            try:
+                                                sb_ed.table("tiempos_entrenamiento").update({
+                                                    "fecha": fecha_ed.strftime("%Y-%m-%d"),
+                                                    "prueba": prueba_ed,
+                                                    "tiempo_formateado": tiempo_ed.strip(),
+                                                    "segundos_totales": secs_ed,
+                                                    "serie": int(serie_ed),
+                                                    "tipo_piscina": tipo_ed,
+                                                    "observaciones": detalle_ed,
+                                                }).eq("id", int(etiquetas[elegido])).execute()
+                                                refrescar_tiempos_entrenamiento()
+                                                st.success("Entrenamiento actualizado. El dashboard usa la misma columna de prueba.")
+                                                st.rerun()
+                                            except Exception as e:
+                                                st.error(f"No se pudo guardar. Detalle: {e}")
+                                        else:
+                                            st.info("Modo local: el cambio no se guarda en Supabase.")
+
+        with e3:
             st.info(
                 "💡 **Pasos:**  \n"
                 "1. Descarga la plantilla — ya tiene los nombres e IDs de los nadadores.  \n"
                 "2. Completa: **fecha, prueba, serie, tipo_piscina, tiempo_formateado, observaciones**.  \n"
-                "3. **No modifiques** las columnas `id_nadador` ni `nombre`."
+                "3. En **prueba** usa el catálogo (ej. `100 Libre`), no un texto libre distinto cada día.  \n"
+                "4. **No modifiques** las columnas `id_nadador` ni `nombre`."
             )
             plantilla_ent = pd.DataFrame({
                 'id_nadador': _nad_df[_id_col].values, 'nombre': _nad_df['nombre'].values,
