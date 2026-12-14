@@ -335,6 +335,171 @@ def _resumen_asistencia(recs, fecha):
     )
 
 
+def mover_asistencia_grupo(fecha_origen, fecha_destino, ids_nadador, grupo=None):
+    """Mueve la lista de un grupo de una fecha a otra sin perder marcas.
+
+    Devuelve (ok, mensaje). Si hay conflicto en la fecha destino, no cambia nada.
+    """
+    origen = _texto_limpio(fecha_origen)
+    destino = _texto_limpio(fecha_destino)
+    ids = sorted({i for i in (_anio_entero(x) for x in (ids_nadador or [])) if i is not None})
+    if not origen or not destino:
+        return False, "Falta la fecha de origen o la nueva fecha."
+    if origen == destino:
+        return False, "La nueva fecha es la misma que la actual."
+    if not ids:
+        return False, "No hay nadadores del grupo para mover en esa fecha."
+
+    supabase = init_connection()
+    if supabase is None:
+        return False, "Sin conexión a la base de datos."
+
+    try:
+        filas = (
+            supabase.table("asistencias")
+            .select("id,id_nadador,fecha,estado,motivo,observacion")
+            .eq("fecha", origen)
+            .in_("id_nadador", ids)
+            .execute()
+            .data
+            or []
+        )
+    except Exception as e:
+        return False, f"No se pudo leer la asistencia del día: {e}"
+
+    if not filas:
+        return False, "No hay asistencia guardada de este grupo en la fecha actual."
+
+    try:
+        conflictos = (
+            supabase.table("asistencias")
+            .select("id_nadador")
+            .eq("fecha", destino)
+            .in_("id_nadador", [r["id_nadador"] for r in filas])
+            .execute()
+            .data
+            or []
+        )
+    except Exception as e:
+        return False, f"No se pudo revisar la fecha destino: {e}"
+
+    if conflictos:
+        return (
+            False,
+            "No se movió la lista: en la nueva fecha ya hay asistencia de alguien de este grupo. "
+            "Abre ese día, corrige o borra esas marcas, y vuelve a intentar.",
+        )
+
+    try:
+        for fila in filas:
+            rid = _anio_entero(fila.get("id"))
+            if rid is None:
+                continue
+            supabase.table("asistencias").update({"fecha": destino}).eq("id", rid).execute()
+    except Exception as e:
+        return False, f"Error al mover la asistencia: {e}"
+
+    if grupo:
+        try:
+            notas = (
+                supabase.table("incidencias_clase")
+                .select("id")
+                .eq("fecha", origen)
+                .eq("grupo", str(grupo))
+                .execute()
+                .data
+                or []
+            )
+            for nota in notas:
+                nid = _anio_entero(nota.get("id"))
+                if nid is None:
+                    continue
+                supabase.table("incidencias_clase").update({"fecha": destino}).eq("id", nid).execute()
+            fresco = supabase.table("incidencias_clase").select("*").execute().data
+            st.session_state.incidencias_df = (
+                pd.DataFrame(fresco)
+                if fresco
+                else pd.DataFrame(columns=["id", "fecha", "grupo", "tipo", "id_nadador", "descripcion"])
+            )
+        except Exception:
+            # La lista ya se movió; la incidencia se puede reescribir a mano si falla.
+            pass
+
+    return (
+        True,
+        f"Lista movida: {len(filas)} marca(s) del {origen} pasaron al {destino}.",
+    )
+
+
+def borrar_asistencia_grupo(fecha, ids_nadador, grupo=None):
+    """Elimina la lista del grupo en esa fecha (día sin clase / tomada por error).
+
+    Devuelve (ok, mensaje). Solo borra nadadores del grupo indicado.
+    """
+    fecha_str = _texto_limpio(fecha)
+    ids = sorted({i for i in (_anio_entero(x) for x in (ids_nadador or [])) if i is not None})
+    if not fecha_str:
+        return False, "Falta la fecha a limpiar."
+    if not ids:
+        return False, "No hay nadadores del grupo para borrar en esa fecha."
+
+    supabase = init_connection()
+    if supabase is None:
+        return False, "Sin conexión a la base de datos."
+
+    try:
+        filas = (
+            supabase.table("asistencias")
+            .select("id")
+            .eq("fecha", fecha_str)
+            .in_("id_nadador", ids)
+            .execute()
+            .data
+            or []
+        )
+    except Exception as e:
+        return False, f"No se pudo leer la asistencia del día: {e}"
+
+    if not filas:
+        return False, "No hay asistencia guardada de este grupo en esa fecha."
+
+    try:
+        for fila in filas:
+            rid = _anio_entero(fila.get("id"))
+            if rid is None:
+                continue
+            supabase.table("asistencias").delete().eq("id", rid).execute()
+    except Exception as e:
+        return False, f"Error al borrar la asistencia: {e}"
+
+    if grupo:
+        try:
+            notas = (
+                supabase.table("incidencias_clase")
+                .select("id")
+                .eq("fecha", fecha_str)
+                .eq("grupo", str(grupo))
+                .execute()
+                .data
+                or []
+            )
+            for nota in notas:
+                nid = _anio_entero(nota.get("id"))
+                if nid is None:
+                    continue
+                supabase.table("incidencias_clase").delete().eq("id", nid).execute()
+            fresco = supabase.table("incidencias_clase").select("*").execute().data
+            st.session_state.incidencias_df = (
+                pd.DataFrame(fresco)
+                if fresco
+                else pd.DataFrame(columns=["id", "fecha", "grupo", "tipo", "id_nadador", "descripcion"])
+            )
+        except Exception:
+            pass
+
+    return True, f"Lista borrada: {len(filas)} marca(s) del {fecha_str} se quitaron del grupo."
+
+
 MESES = [
     "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
     "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
@@ -2153,7 +2318,11 @@ def mostrar_asistencia():
         with col1:
             grupo_seleccionado = st.selectbox("Grupo:", grupos_asignados, key="asist_registro_grupo")
         with col2:
-            fecha_seleccionada = st.date_input("Fecha de la clase:", datetime.today())
+            fecha_seleccionada = st.date_input(
+                "Fecha de la clase:",
+                datetime.today(),
+                key="asist_fecha_clase",
+            )
         nadadores_del_grupo = roster[roster['grupo'] == grupo_seleccionado]
     st.caption("Marca una sola casilla por nadador: completa, parcial o ausencia. El texto de observación se habilita solo en parcial.")
 
@@ -2279,6 +2448,70 @@ def mostrar_asistencia():
                 st.success(_resumen_asistencia(recs, fecha_seleccionada) + " (modo local)")
             else:
                 st.info("No hay nadadores en este grupo para guardar.")
+
+        ids_grupo = [
+            i
+            for i in (_anio_entero(x) for x in nadadores_del_grupo.get("id_nadador", pd.Series(dtype=object)))
+            if i is not None
+        ]
+        marcas_grupo_hoy = sum(1 for i in ids_grupo if i in registros)
+        if marcas_grupo_hoy > 0:
+            st.markdown("---")
+            st.subheader("Corregir o limpiar esta lista")
+            st.caption(
+                "Si la lista se guardó en el día equivocado, elige la fecha real y muévela. "
+                "Si ese día no hubo clase, bórrala: deja de contar en el resumen del mes. "
+                "Solo afecta a este grupo."
+            )
+            col_nueva, col_btn = st.columns([2, 1])
+            with col_nueva:
+                nueva_fecha = st.date_input(
+                    "Nueva fecha de la clase",
+                    value=fecha_seleccionada,
+                    key=f"asist_mover_fecha_{grupo_seleccionado}_{fecha_str}",
+                )
+            with col_btn:
+                st.write("")
+                st.write("")
+                mover = st.button(
+                    "Mover lista a la nueva fecha",
+                    type="secondary",
+                    key=f"asist_mover_btn_{grupo_seleccionado}_{fecha_str}",
+                )
+            if mover:
+                ok, mensaje = mover_asistencia_grupo(
+                    fecha_str,
+                    nueva_fecha.strftime("%Y-%m-%d"),
+                    ids_grupo,
+                    grupo=grupo_seleccionado,
+                )
+                if ok:
+                    st.session_state["asist_fecha_clase"] = nueva_fecha
+                    st.success(mensaje)
+                    st.rerun()
+                else:
+                    st.error(mensaje)
+
+            confirmar_borrado = st.checkbox(
+                f"Confirmo borrar la lista de {grupo_seleccionado} del {fecha_seleccionada.strftime('%d-%m-%Y')}",
+                key=f"asist_borrar_ok_{grupo_seleccionado}_{fecha_str}",
+            )
+            if st.button(
+                "Borrar lista de este día",
+                type="secondary",
+                disabled=not confirmar_borrado,
+                key=f"asist_borrar_btn_{grupo_seleccionado}_{fecha_str}",
+            ):
+                ok, mensaje = borrar_asistencia_grupo(
+                    fecha_str,
+                    ids_grupo,
+                    grupo=grupo_seleccionado,
+                )
+                if ok:
+                    st.success(mensaje)
+                    st.rerun()
+                else:
+                    st.error(mensaje)
 
     st.markdown("---")
     st.subheader("📝 Incidencia de la clase")
