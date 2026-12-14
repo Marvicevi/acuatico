@@ -7,6 +7,7 @@
 import hashlib
 import hmac
 import io
+import re
 import time
 
 import streamlit as st
@@ -18,6 +19,15 @@ try:
     from supabase import create_client, Client
 except ImportError:
     pass
+
+ESTILOS_CATALOGO = [
+    '50 Libre', '100 Libre', '200 Libre', '400 Libre', '800 Libre', '1500 Libre',
+    '50 Espalda', '100 Espalda', '200 Espalda',
+    '50 Pecho', '100 Pecho', '200 Pecho',
+    '50 Mariposa', '100 Mariposa', '200 Mariposa',
+    '100 IM', '200 IM', '400 IM',
+]
+ORIGENES_TIEMPO = ["Todos", "Competencia", "Entrenamiento"]
 
 def convertir_tiempo_a_segundos(tiempo_str):
     """Convierte formato MM:SS,MS a float de segundos totales."""
@@ -1227,6 +1237,108 @@ def tiempos_del_nadador(id_nadador):
     return tiempos[tiempos[col].map(_anio_entero) == clave].copy()
 
 
+def normalizar_estilo_prueba(valor):
+    """Une el texto libre de entrenamiento con el catálogo de pruebas cuando se puede."""
+    texto = _texto_limpio(valor)
+    if not texto:
+        return ""
+    for est in ESTILOS_CATALOGO:
+        if texto.casefold() == est.casefold():
+            return est
+    limpio = re.sub(r"(?i)\b(\d+)\s*m(?:ts|etros)?\b", r"\1", texto)
+    limpio = re.sub(r"(?i)\bcombinado(?:\s*individual)?\b|\(\s*ci\s*\)|\bci\b|\(\s*im\s*\)", "IM", limpio)
+    limpio = re.sub(r"\s+", " ", limpio).strip()
+    for est in ESTILOS_CATALOGO:
+        if limpio.casefold().replace(" ", "") == est.casefold().replace(" ", ""):
+            return est
+        if est.casefold() in limpio.casefold():
+            return est
+    return texto
+
+
+def refrescar_tiempos_entrenamiento():
+    _recargar_tabla(
+        "tiempos_entrenamiento",
+        "tiempos_ent_df",
+        ["id", "id_nadador", "fecha", "prueba", "tiempo_formateado", "segundos_totales", "serie", "tipo_piscina", "observaciones"],
+    )
+
+
+def tiempos_legajo(id_nadador, origen="Todos"):
+    """Competencia y/o entrenamiento de una ficha, listos para el dashboard."""
+    columnas = [
+        "id_nadador", "fecha", "lugar", "estilo", "tiempo_formateado",
+        "segundos_totales", "tipo_piscina", "origen",
+    ]
+    partes = []
+    origen = origen if origen in ORIGENES_TIEMPO else "Todos"
+    if origen in ("Todos", "Competencia"):
+        competencia = tiempos_del_nadador(id_nadador)
+        if not competencia.empty:
+            bloque = competencia.copy()
+            bloque["origen"] = "Competencia"
+            if "estilo" not in bloque.columns and "prueba" in bloque.columns:
+                bloque["estilo"] = bloque["prueba"].map(normalizar_estilo_prueba)
+            if "lugar" not in bloque.columns:
+                bloque["lugar"] = ""
+            partes.append(bloque)
+    if origen in ("Todos", "Entrenamiento"):
+        entrenamiento = filas_del_nadador(st.session_state.get("tiempos_ent_df"), id_nadador)
+        if not entrenamiento.empty:
+            bloque = entrenamiento.copy()
+            bloque["origen"] = "Entrenamiento"
+            bloque["estilo"] = bloque["prueba"].map(normalizar_estilo_prueba) if "prueba" in bloque.columns else ""
+            serie = bloque["serie"] if "serie" in bloque.columns else None
+            if serie is not None:
+                bloque["lugar"] = [
+                    f"Entrenamiento · serie {s}" if pd.notna(s) and str(s).strip() else "Entrenamiento"
+                    for s in serie
+                ]
+            else:
+                bloque["lugar"] = "Entrenamiento"
+            partes.append(bloque)
+    if not partes:
+        return pd.DataFrame(columns=columnas)
+    unidos = pd.concat(partes, ignore_index=True, sort=False)
+    for col in columnas:
+        if col not in unidos.columns:
+            unidos[col] = "" if col != "segundos_totales" else None
+    return unidos
+
+
+def filtro_origen_tiempos(clave="filtro_origen_tiempos"):
+    """Selector compartido: competencia, entrenamiento o todos."""
+    return st.radio(
+        "Tiempos a mostrar",
+        ORIGENES_TIEMPO,
+        horizontal=True,
+        key=clave,
+        help="Aplica al resumen, a la telaraña y a la evolución.",
+    )
+
+
+def tests_del_nadador(id_nadador):
+    """Resultados de tests ligados a la ficha, con el nombre y la fecha del test."""
+    resultados = filas_del_nadador(st.session_state.get("resultados_test_df"), id_nadador)
+    if resultados.empty:
+        return pd.DataFrame(columns=["Fecha del test", "Test", "resultado", "observaciones"])
+    tests = st.session_state.get("tests_df", pd.DataFrame())
+    nombres = {}
+    fechas = {}
+    if isinstance(tests, pd.DataFrame) and not tests.empty and "id" in tests.columns:
+        for _, test in tests.iterrows():
+            clave = _anio_entero(test.get("id"))
+            if clave is None:
+                continue
+            nombres[clave] = _texto_limpio(test.get("nombre"))
+            fechas[clave] = _fecha_corta(test.get("fecha"))
+    vista = resultados.copy()
+    vista["Test"] = vista["id_test"].map(lambda valor: nombres.get(_anio_entero(valor), ""))
+    vista["Fecha del test"] = vista["id_test"].map(lambda valor: fechas.get(_anio_entero(valor), ""))
+    cols = [c for c in ["Fecha del test", "Test", "resultado", "observaciones"] if c in vista.columns]
+    return vista[cols]
+
+
 def filas_del_nadador(df, id_nadador):
     """Deja solo las filas de una ficha. Si no hay id, no devuelve nada."""
     if not isinstance(df, pd.DataFrame) or df.empty or "id_nadador" not in df.columns:
@@ -1309,22 +1421,28 @@ def anotar_ficha_en_cuenta(supabase, id_usuario, id_nadador):
 
 # --- Definición de las Páginas como Funciones ---
 
-def analisis_de_nadador(nadador_row):
-    """Telaraña, evolución y progresión de una sola ficha."""
+def analisis_de_nadador(nadador_row, origen="Todos"):
+    """Telaraña, evolución, tests y progresión de una sola ficha."""
     nadador_seleccionado = _texto_limpio(nadador_row.get("nombre")) or "Nadador"
     id_nadador = nadador_row.get('id_nadador', nadador_row.get('id', None))
     cat_actual = nadador_row['categoria'] if pd.notna(nadador_row['categoria']) else ""
-    tiempos_nadador = tiempos_del_nadador(id_nadador)
+    tiempos_nadador = tiempos_legajo(id_nadador, origen)
 
     col1, col2 = st.columns([1.2, 1])
     with col1:
-        st.write(f"**Tiempos Registrados: {nadador_seleccionado}" + (f" ({cat_actual})" if cat_actual else "") + "**")
+        etiqueta_origen = origen if origen != "Todos" else "competencia y entrenamiento"
+        st.write(
+            f"**Tiempos registrados ({etiqueta_origen}): {nadador_seleccionado}"
+            + (f" ({cat_actual})" if cat_actual else "")
+            + "**"
+        )
         if not tiempos_nadador.empty:
             _disp = tiempos_nadador.copy()
             _disp['Tiempo'] = _disp.apply(formatear_tiempo_con_icono, axis=1)
-            st.dataframe(_disp[['fecha', 'lugar', 'estilo', 'Tiempo']], use_container_width=True)
+            cols_disp = [c for c in ['fecha', 'origen', 'lugar', 'estilo', 'Tiempo'] if c in _disp.columns]
+            st.dataframe(_disp[cols_disp], use_container_width=True, hide_index=True)
         else:
-            st.warning("Este nadador aún no tiene tiempos registrados.")
+            st.warning(f"Este nadador aún no tiene tiempos de {etiqueta_origen}.")
     with col2:
         st.write("**Desempeño vs. Múltiples Categorías (Telaraña)**")
 
@@ -1373,9 +1491,13 @@ def analisis_de_nadador(nadador_row):
         categorias_estilos = sorted(
             estilo for estilo, segundos in mejores_tiempos.items()
             if pd.notna(segundos) and float(segundos) > 0
+            and any(estilo in marcas_obj.get(c, {}) for c in cats_plot)
         )
         if not categorias_estilos:
-            st.info("La telaraña muestra solo las pruebas con un tiempo registrado. Este nadador todavía no tiene ninguna.")
+            st.info(
+                "La telaraña usa solo pruebas con marca mínima cargada. "
+                "Con este filtro, este nadador todavía no tiene ninguna de esas pruebas."
+            )
         else:
             # Determinar categoría top automáticamente (la menor de la lista)
             estilo_ref = categorias_estilos[0]
@@ -1469,17 +1591,21 @@ def analisis_de_nadador(nadador_row):
                             _sub['lugar'].map(torneo_corto).tolist()
                             if _tiene_lugar else ["Sin torneo"] * len(_sub)
                         )
+                        _origenes = (
+                            _sub['origen'].astype(str).tolist()
+                            if 'origen' in _sub.columns else ["—"] * len(_sub)
+                        )
                         _fig_ev.add_trace(go.Scatter(
                             x=_sub['fecha'], y=_sub[_sec_col_ev],
                             mode='markers',
                             name=_ps['label'],
                             marker=dict(color=_ps['color'], symbol=_ps['symbol'],
                                         size=12, line=dict(width=1.5, color='white')),
-                            customdata=list(zip(_sub[_tf_col].astype(str), _torneos)),
+                            customdata=list(zip(_sub[_tf_col].astype(str), _torneos, _origenes)),
                             hovertemplate=(
                                 '<b>%{customdata[0]}</b><br>'
                                 '%{x|%d/%m/%Y}<br>'
-                                '%{customdata[1]}'
+                                '%{customdata[2]} · %{customdata[1]}'
                                 '<extra>' + _ps['label'] + '</extra>'
                             ),
                             showlegend=False
@@ -1603,9 +1729,20 @@ def analisis_de_nadador(nadador_row):
                             )
     # ───────────────────────────────────────────────────────────────────
 
+    st.markdown("---")
+    st.markdown("### 🏁 Tests de este nadador")
+    tests_nad = tests_del_nadador(id_nadador)
+    if tests_nad.empty:
+        st.caption("Todavía no hay resultados de tests para este nadador.")
+    else:
+        st.dataframe(tests_nad, use_container_width=True, hide_index=True)
+
 def mostrar_dashboard():
     """Muestra el contenido de la página Dashboard."""
     refrescar_tiempos()
+    refrescar_tiempos_entrenamiento()
+    _recargar_tabla("tests", "tests_df", ["id", "nombre", "fecha", "grupo", "descripcion"])
+    _recargar_tabla("resultados_test", "resultados_test_df", ["id", "id_test", "id_nadador", "resultado", "observaciones"])
     if st.session_state.user_role in ['Entrenador', 'Directiva', 'Master']:
         if st.session_state.user_role == 'Directiva':
             st.header("Vista Directiva (Solo Lectura) 👁️")
@@ -1620,6 +1757,8 @@ def mostrar_dashboard():
         if st.session_state.user_role == 'Entrenador' and ('Todos' in user_info['grupos_asignados'] or not user_info['grupos_asignados']):
             grupos_asignados = roster['grupo'].dropna().unique().tolist()
         grupos_asignados = [g for g in grupos_asignados if pd.notna(g) and str(g).strip()]
+
+        origen_dash = filtro_origen_tiempos("filtro_origen_dashboard_staff")
         
         # Opciones de resumen
         if not grupos_asignados:
@@ -1634,11 +1773,11 @@ def mostrar_dashboard():
                 nadadores_del_grupo = roster[roster['grupo'] == grupo_seleccionado]
 
         st.subheader("Resumen de Marcas del Grupo")
-        st.caption("Solo la mejor marca de cada prueba, en MM:SS,MS.")
+        st.caption(f"Solo la mejor marca de cada prueba ({origen_dash.lower()}), en MM:SS,MS.")
         resumen_data = []
         for _, nad in nadadores_del_grupo.iterrows():
             _id_nad = nad.get('id_nadador', nad.get('id', None))
-            tiempos_nad = tiempos_del_nadador(_id_nad)
+            tiempos_nad = tiempos_legajo(_id_nad, origen_dash)
             _sec = 'segundos_totales' if 'segundos_totales' in tiempos_nad.columns else 'segundos'
             mejores = {}
             if not tiempos_nad.empty and 'estilo' in tiempos_nad.columns and _sec in tiempos_nad.columns:
@@ -1664,7 +1803,7 @@ def mostrar_dashboard():
         
         if nadador_seleccionado:
             nadador_row = nadadores_del_grupo[nadadores_del_grupo['nombre'] == nadador_seleccionado].iloc[0]
-            analisis_de_nadador(nadador_row)
+            analisis_de_nadador(nadador_row, origen_dash)
 
     elif st.session_state.user_role == 'Nadador':
         mostrar_ficha_propia()
@@ -1774,45 +1913,23 @@ def _medidas_de_uno(id_nadador, nombre):
     st.plotly_chart(fig_comp, use_container_width=True)
 
 
-def _tiempos_y_tests_de_uno(id_nadador):
-    st.markdown("**Competencia**")
-    competencia = tiempos_del_nadador(id_nadador)
-    if competencia.empty:
-        st.caption("Todavía no hay tiempos de competencia.")
+def _tiempos_y_tests_de_uno(id_nadador, origen="Todos"):
+    st.markdown("**Tiempos del legajo**")
+    unidos = tiempos_legajo(id_nadador, origen)
+    if unidos.empty:
+        st.caption("Todavía no hay tiempos para este filtro.")
     else:
-        vista = competencia.copy()
+        vista = unidos.copy()
         vista["Tiempo"] = vista.apply(formatear_tiempo_con_icono, axis=1)
-        cols = [c for c in ["fecha", "lugar", "estilo", "Tiempo", "tipo_piscina"] if c in vista.columns]
+        cols = [c for c in ["fecha", "origen", "lugar", "estilo", "Tiempo", "tipo_piscina"] if c in vista.columns]
         st.dataframe(vista[cols], use_container_width=True, hide_index=True)
 
-    st.markdown("**Entrenamiento**")
-    entrenamiento = filas_del_nadador(st.session_state.get("tiempos_ent_df"), id_nadador)
-    if entrenamiento.empty:
-        st.caption("Todavía no hay tiempos de entrenamiento.")
-    else:
-        cols_e = [c for c in ["fecha", "prueba", "tiempo_formateado", "serie", "tipo_piscina", "observaciones"] if c in entrenamiento.columns]
-        st.dataframe(entrenamiento[cols_e], use_container_width=True, hide_index=True)
-
     st.markdown("**Tests**")
-    resultados = filas_del_nadador(st.session_state.get("resultados_test_df"), id_nadador)
-    if resultados.empty:
+    tests_nad = tests_del_nadador(id_nadador)
+    if tests_nad.empty:
         st.caption("Todavía no hay resultados de tests.")
-        return
-    tests = st.session_state.get("tests_df", pd.DataFrame())
-    nombres = {}
-    fechas = {}
-    if isinstance(tests, pd.DataFrame) and not tests.empty and "id" in tests.columns:
-        for _, test in tests.iterrows():
-            clave = _anio_entero(test.get("id"))
-            if clave is None:
-                continue
-            nombres[clave] = _texto_limpio(test.get("nombre"))
-            fechas[clave] = _fecha_corta(test.get("fecha"))
-    resultados = resultados.copy()
-    resultados["Test"] = resultados["id_test"].map(lambda valor: nombres.get(_anio_entero(valor), ""))
-    resultados["Fecha del test"] = resultados["id_test"].map(lambda valor: fechas.get(_anio_entero(valor), ""))
-    cols_t = [c for c in ["Fecha del test", "Test", "resultado", "observaciones"] if c in resultados.columns]
-    st.dataframe(resultados[cols_t], use_container_width=True, hide_index=True)
+    else:
+        st.dataframe(tests_nad, use_container_width=True, hide_index=True)
 
 
 def mostrar_ficha_propia():
@@ -1863,15 +1980,16 @@ def mostrar_ficha_propia():
     }
     st.dataframe(pd.DataFrame([datos]), use_container_width=True, hide_index=True)
 
+    origen_ficha = filtro_origen_tiempos("filtro_origen_dashboard_nadador")
     tab_ev, tab_as, tab_med, tab_ti = st.tabs(["Evolución", "Asistencia", "Medidas", "Tiempos y tests"])
     with tab_ev:
-        analisis_de_nadador(ficha)
+        analisis_de_nadador(ficha, origen_ficha)
     with tab_as:
         _asistencia_de_uno(ficha)
     with tab_med:
         _medidas_de_uno(ficha.get("id_nadador"), nombre)
     with tab_ti:
-        _tiempos_y_tests_de_uno(ficha.get("id_nadador"))
+        _tiempos_y_tests_de_uno(ficha.get("id_nadador"), origen_ficha)
 
 
 def mostrar_asistencia():
@@ -2329,7 +2447,9 @@ def registrar_tiempos():
                                         "segundos_totales": secs_ent, "serie": int(serie_ent),
                                         "tipo_piscina": tipo_p_ent, "observaciones": obs_ent
                                     }).execute()
-                                    st.success(f"✅ Guardado: {prueba_ent} — {tiempo_ent}")
+                                    refrescar_tiempos_entrenamiento()
+                                    st.success(f"✅ Guardado: {prueba_ent} — {tiempo_ent}. Queda en el legajo del nadador.")
+                                    st.rerun()
                                 except Exception as e: st.error(f"Error BD: {e}")
                             else:
                                 st.success("Modo local: Tiempo guardado (simulado).")
@@ -2339,11 +2459,12 @@ def registrar_tiempos():
                         st.error("Completa al menos la prueba y el tiempo.")
 
             # Historial del nadador seleccionado
+            refrescar_tiempos_entrenamiento()
             tent_ss = st.session_state.get('tiempos_ent_df', pd.DataFrame())
             if not tent_ss.empty and 'id_nadador' in tent_ss.columns:
                 nr2 = _nad_df[_nad_df['nombre'] == nad_ent_sel]
                 if not nr2.empty:
-                    hist_e = tent_ss[tent_ss['id_nadador'] == nr2.iloc[0][_id_col]]
+                    hist_e = filas_del_nadador(tent_ss, nr2.iloc[0][_id_col])
                     if not hist_e.empty:
                         st.markdown(f"**Historial — {nad_ent_sel}:**")
                         cols_h = [c for c in ['fecha','prueba','serie','tiempo_formateado','tipo_piscina','observaciones'] if c in hist_e.columns]
@@ -2383,8 +2504,10 @@ def registrar_tiempos():
                             if sb:
                                 try:
                                     sb.table("tiempos_entrenamiento").insert(df_ie.to_dict('records')).execute()
-                                    st.success(f"✅ ¡{len(df_ie)} registros cargados!")
+                                    refrescar_tiempos_entrenamiento()
+                                    st.success(f"✅ ¡{len(df_ie)} registros cargados! Quedan en el legajo de cada nadador.")
                                     st.balloons()
+                                    st.rerun()
                                 except Exception as e: st.error(f"❌ Error BD: {e}")
                             else:
                                 st.info("💡 Modo Prototipo: sin conexión a Supabase.")
