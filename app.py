@@ -3257,7 +3257,15 @@ def mostrar_tests():
     if rol not in ['Entrenador', 'Master', 'Directiva']:
         st.warning("Sección no disponible para tu perfil.")
         return
-    solo_lectura = (rol == 'Directiva')
+    # El entrenador y el master crean tests y cargan resultados. La directiva solo mira.
+    solo_lectura = rol == 'Directiva'
+    if solo_lectura:
+        st.info("👁️ Modo vista — el master y la entrenadora crean los tests y cargan los resultados.")
+    else:
+        st.caption("Puedes crear un test y cargar resultados. Después de guardar, la lista se actualiza sola.")
+
+    _recargar_tabla("tests", "tests_df", ["id", "nombre", "fecha", "grupo", "descripcion"])
+    _recargar_tabla("resultados_test", "resultados_test_df", ["id", "id_test", "id_nadador", "resultado", "observaciones"])
 
     tv1, tv2, tv3 = st.tabs(["Ver Tests", "Crear Test", "Registrar Resultados"])
 
@@ -3277,7 +3285,7 @@ def mostrar_tests():
                         st.write(f"**Descripción:** {test['descripcion']}")
                     t_id = test.get('id', -1)
                     if not res_df.empty and 'id_test' in res_df.columns:
-                        res_t = res_df[res_df['id_test'] == t_id]
+                        res_t = res_df[res_df['id_test'].map(_anio_entero) == _anio_entero(t_id)]
                         if not res_t.empty:
                             st.markdown("**Resultados:**")
                             nombres = fichas_por_id(st.session_state.nadadores_df)
@@ -3307,14 +3315,21 @@ def mostrar_tests():
                     desc_t   = st.text_area("Descripción", placeholder="Ej: 10 rep. de 400m libre con 30s descanso")
                 if st.form_submit_button("✅ Crear Test", type="primary"):
                     if nombre_t.strip():
-                        rec_t = {"nombre": nombre_t, "fecha": fecha_t.strftime('%Y-%m-%d'), "grupo": grupo_t, "descripcion": desc_t}
+                        rec_t = {
+                            "nombre": nombre_t.strip(),
+                            "fecha": fecha_t.strftime('%Y-%m-%d'),
+                            "grupo": grupo_t,
+                            "descripcion": desc_t,
+                        }
                         sb = init_connection()
                         if sb:
                             try:
                                 sb.table("tests").insert(rec_t).execute()
-                                st.success(f"✅ Test '{nombre_t}' creado.")
+                                _recargar_tabla("tests", "tests_df", ["id", "nombre", "fecha", "grupo", "descripcion"])
+                                st.success(f"✅ Test '{nombre_t.strip()}' creado. Ya aparece en Ver Tests y en Registrar Resultados.")
                                 st.rerun()
-                            except Exception as e: st.error(f"Error BD: {e}")
+                            except Exception as e:
+                                st.error(f"No se pudo crear el test. Detalle: {e}")
                         else:
                             st.success("Modo local: Test creado (simulado).")
                     else:
@@ -3327,7 +3342,7 @@ def mostrar_tests():
         else:
             tst_df2 = st.session_state.get('tests_df', pd.DataFrame())
             if tst_df2.empty:
-                st.warning("Primero crea un test en la pestaña anterior.")
+                st.warning("Primero crea un test en la pestaña Crear Test.")
             else:
                 opciones_t = tst_df2.apply(lambda r: f"{r.get('nombre','')} ({r.get('fecha','')})", axis=1).tolist()
                 idx_t = st.selectbox("Selecciona el Test:", range(len(opciones_t)), format_func=lambda i: opciones_t[i])
@@ -3370,9 +3385,15 @@ def mostrar_tests():
                             if sb2:
                                 try:
                                     sb2.table("resultados_test").insert(recs_r).execute()
+                                    _recargar_tabla(
+                                        "resultados_test",
+                                        "resultados_test_df",
+                                        ["id", "id_test", "id_nadador", "resultado", "observaciones"],
+                                    )
                                     st.success(f"✅ {len(recs_r)} resultados guardados.")
                                     st.rerun()
-                                except Exception as e: st.error(f"Error BD: {e}")
+                                except Exception as e:
+                                    st.error(f"No se pudieron guardar los resultados. Detalle: {e}")
                             else:
                                 st.success("Modo local: Resultados guardados (simulado).")
 
