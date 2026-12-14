@@ -3262,10 +3262,51 @@ def mostrar_tests():
     if solo_lectura:
         st.info("👁️ Modo vista — el master y la entrenadora crean los tests y cargan los resultados.")
     else:
-        st.caption("Puedes crear un test y cargar resultados. Después de guardar, la lista se actualiza sola.")
+        st.caption(
+            "Puedes crear un test y cargar resultados una sola vez. "
+            "Los resultados no se editan. Si quedó duplicado, elimina el test completo en Ver Tests."
+        )
 
     _recargar_tabla("tests", "tests_df", ["id", "nombre", "fecha", "grupo", "descripcion"])
     _recargar_tabla("resultados_test", "resultados_test_df", ["id", "id_test", "id_nadador", "resultado", "observaciones"])
+
+    def _resultados_del_test(id_test, res_df):
+        if res_df is None or getattr(res_df, "empty", True) or "id_test" not in res_df.columns:
+            return pd.DataFrame()
+        return res_df[res_df["id_test"].map(_anio_entero) == _anio_entero(id_test)].copy()
+
+    def _vista_resultados_test(res_t):
+        if res_t.empty:
+            st.caption("Sin resultados registrados para este test.")
+            return
+        st.markdown("**Resultados:**")
+        nombres = fichas_por_id(st.session_state.nadadores_df)
+        vista = res_t.copy()
+        if "id_nadador" in vista.columns:
+            vista["nombre"] = [nombres.get(_anio_entero(valor)) for valor in vista["id_nadador"]]
+        cols_r = [c for c in ["nombre", "resultado", "observaciones"] if c in vista.columns]
+        st.dataframe(vista[cols_r], use_container_width=True, hide_index=True)
+
+    def _eliminar_test(id_test, nombre_test):
+        sb = init_connection()
+        if not sb:
+            st.error("Sin conexión a la base. No se eliminó el test.")
+            return
+        try:
+            tid = int(id_test)
+            sb.table("resultados_test").delete().eq("id_test", tid).execute()
+            sb.table("tests").delete().eq("id", tid).execute()
+            _recargar_tabla("tests", "tests_df", ["id", "nombre", "fecha", "grupo", "descripcion"])
+            _recargar_tabla(
+                "resultados_test",
+                "resultados_test_df",
+                ["id", "id_test", "id_nadador", "resultado", "observaciones"],
+            )
+            st.session_state.pop(f"confirmar_borrar_test_{tid}", None)
+            st.success(f"Se eliminó el test «{nombre_test}» y sus resultados.")
+            st.rerun()
+        except Exception as e:
+            st.error(f"No se pudo eliminar el test. Detalle: {e}")
 
     tv1, tv2, tv3 = st.tabs(["Ver Tests", "Crear Test", "Registrar Resultados"])
 
@@ -3280,25 +3321,37 @@ def mostrar_tests():
             filtro_t = st.selectbox("Filtrar por grupo:", grupos_t, key="tst_filtro")
             df_show = tst_df if filtro_t == 'Todos' else tst_df[tst_df['grupo'] == filtro_t]
             for _, test in df_show.iterrows():
-                with st.expander(f"📌 {test.get('nombre','')} — {test.get('fecha','')} | Grupo: {test.get('grupo','')}"):
+                nombre_test = _texto_limpio(test.get("nombre")) or "Test"
+                t_id = _anio_entero(test.get("id"))
+                with st.expander(f"📌 {nombre_test} — {test.get('fecha','')} | Grupo: {test.get('grupo','')}"):
                     if test.get('descripcion'):
                         st.write(f"**Descripción:** {test['descripcion']}")
-                    t_id = test.get('id', -1)
-                    if not res_df.empty and 'id_test' in res_df.columns:
-                        res_t = res_df[res_df['id_test'].map(_anio_entero) == _anio_entero(t_id)]
-                        if not res_t.empty:
-                            st.markdown("**Resultados:**")
-                            nombres = fichas_por_id(st.session_state.nadadores_df)
-                            res_t = res_t.copy()
-                            if 'id_nadador' in res_t.columns:
-                                res_t['nombre'] = [
-                                    nombres.get(_anio_entero(valor)) for valor in res_t['id_nadador']
-                                ]
-                            merged = res_t
-                            cols_r = [c for c in ['nombre', 'resultado', 'observaciones'] if c in merged.columns]
-                            st.dataframe(merged[cols_r], use_container_width=True, hide_index=True)
+                    res_t = _resultados_del_test(t_id, res_df)
+                    _vista_resultados_test(res_t)
+                    if not solo_lectura and t_id is not None:
+                        st.markdown("---")
+                        clave_confirm = f"confirmar_borrar_test_{t_id}"
+                        if not st.session_state.get(clave_confirm):
+                            if st.button(
+                                "Eliminar este test",
+                                key=f"borrar_test_{t_id}",
+                                type="secondary",
+                            ):
+                                st.session_state[clave_confirm] = True
+                                st.rerun()
                         else:
-                            st.caption("Sin resultados registrados para este test.")
+                            st.warning(
+                                f"Se va a borrar «{nombre_test}» y todos sus resultados. "
+                                "Los resultados no se pueden editar; si estaba duplicado, elimínalo y crea uno nuevo."
+                            )
+                            col_si, col_no = st.columns(2)
+                            with col_si:
+                                if st.button("Sí, eliminar", key=f"borrar_test_si_{t_id}", type="primary"):
+                                    _eliminar_test(t_id, nombre_test)
+                            with col_no:
+                                if st.button("Cancelar", key=f"borrar_test_no_{t_id}"):
+                                    st.session_state[clave_confirm] = False
+                                    st.rerun()
 
     # ── PESTAÑA 2: Crear Test ─────────────────────────────────────────────────
     with tv2:
@@ -3341,61 +3394,71 @@ def mostrar_tests():
             st.info("👁️ Solo lectura.")
         else:
             tst_df2 = st.session_state.get('tests_df', pd.DataFrame())
+            res_df2 = st.session_state.get('resultados_test_df', pd.DataFrame())
             if tst_df2.empty:
                 st.warning("Primero crea un test en la pestaña Crear Test.")
             else:
                 opciones_t = tst_df2.apply(lambda r: f"{r.get('nombre','')} ({r.get('fecha','')})", axis=1).tolist()
-                idx_t = st.selectbox("Selecciona el Test:", range(len(opciones_t)), format_func=lambda i: opciones_t[i])
+                idx_t = st.selectbox("Selecciona el Test:", range(len(opciones_t)), format_func=lambda i: opciones_t[i], key="tst_registrar_sel")
                 test_row = tst_df2.iloc[idx_t]
                 test_id  = test_row.get('id')
                 grupo_ts = test_row.get('grupo', 'Todos')
+                ya_cargados = _resultados_del_test(test_id, res_df2)
 
-                nad_df2 = filtrar_nadadores_activos(st.session_state.nadadores_df)
-                nads_filtrados = nad_df2 if grupo_ts == 'Todos' else nad_df2[nad_df2['grupo'] == grupo_ts]
-
-                if nads_filtrados.empty:
-                    st.warning("No hay nadadores en este grupo.")
-                else:
-                    res_input = pd.DataFrame({
-                        'id_nadador':   nads_filtrados['id_nadador'].values,
-                        'nombre':       nads_filtrados['nombre'].values,
-                        'resultado':    '',
-                        'observaciones': ''
-                    })
-                    st.write(f"**Test:** {test_row.get('nombre', '')}")
-                    edited_r = st.data_editor(
-                        res_input,
-                        column_config={
-                            "id_nadador": None,
-                            "nombre": st.column_config.TextColumn("Nadador", disabled=True),
-                            "resultado": st.column_config.TextColumn("Resultado"),
-                            "observaciones": st.column_config.TextColumn("Observaciones")
-                        },
-                        use_container_width=True, hide_index=True, num_rows="fixed"
+                st.write(f"**Test:** {test_row.get('nombre', '')}")
+                if not ya_cargados.empty:
+                    st.info(
+                        "Este test ya tiene resultados. No se pueden editar. "
+                        "Si está duplicado o hay un error, elimínalo en Ver Tests y crea uno nuevo."
                     )
-                    if st.button("💾 Guardar Resultados del Test", type="primary"):
-                        validos = edited_r[edited_r['resultado'].astype(str).str.strip() != '']
-                        if validos.empty:
-                            st.warning("No hay resultados para guardar.")
-                        else:
-                            recs_r = [{"id_test": int(test_id), "id_nadador": int(r['id_nadador']),
-                                       "resultado": r['resultado'], "observaciones": r.get('observaciones','')
-                                      } for _, r in validos.iterrows()]
-                            sb2 = init_connection()
-                            if sb2:
-                                try:
-                                    sb2.table("resultados_test").insert(recs_r).execute()
-                                    _recargar_tabla(
-                                        "resultados_test",
-                                        "resultados_test_df",
-                                        ["id", "id_test", "id_nadador", "resultado", "observaciones"],
-                                    )
-                                    st.success(f"✅ {len(recs_r)} resultados guardados.")
-                                    st.rerun()
-                                except Exception as e:
-                                    st.error(f"No se pudieron guardar los resultados. Detalle: {e}")
+                    _vista_resultados_test(ya_cargados)
+                else:
+                    nad_df2 = filtrar_nadadores_activos(st.session_state.nadadores_df)
+                    nads_filtrados = nad_df2 if grupo_ts == 'Todos' else nad_df2[nad_df2['grupo'] == grupo_ts]
+
+                    if nads_filtrados.empty:
+                        st.warning("No hay nadadores en este grupo.")
+                    else:
+                        res_input = pd.DataFrame({
+                            'id_nadador':   nads_filtrados['id_nadador'].values,
+                            'nombre':       nads_filtrados['nombre'].values,
+                            'resultado':    '',
+                            'observaciones': ''
+                        })
+                        edited_r = st.data_editor(
+                            res_input,
+                            column_config={
+                                "id_nadador": None,
+                                "nombre": st.column_config.TextColumn("Nadador", disabled=True),
+                                "resultado": st.column_config.TextColumn("Resultado"),
+                                "observaciones": st.column_config.TextColumn("Observaciones")
+                            },
+                            use_container_width=True, hide_index=True, num_rows="fixed",
+                            key=f"editor_resultados_test_{_anio_entero(test_id)}",
+                        )
+                        if st.button("💾 Guardar Resultados del Test", type="primary"):
+                            validos = edited_r[edited_r['resultado'].astype(str).str.strip() != '']
+                            if validos.empty:
+                                st.warning("No hay resultados para guardar.")
                             else:
-                                st.success("Modo local: Resultados guardados (simulado).")
+                                recs_r = [{"id_test": int(test_id), "id_nadador": int(r['id_nadador']),
+                                           "resultado": r['resultado'], "observaciones": r.get('observaciones','')
+                                          } for _, r in validos.iterrows()]
+                                sb2 = init_connection()
+                                if sb2:
+                                    try:
+                                        sb2.table("resultados_test").insert(recs_r).execute()
+                                        _recargar_tabla(
+                                            "resultados_test",
+                                            "resultados_test_df",
+                                            ["id", "id_test", "id_nadador", "resultado", "observaciones"],
+                                        )
+                                        st.success(f"✅ {len(recs_r)} resultados guardados.")
+                                        st.rerun()
+                                    except Exception as e:
+                                        st.error(f"No se pudieron guardar los resultados. Detalle: {e}")
+                                else:
+                                    st.success("Modo local: Resultados guardados (simulado).")
 
 
 # --- Lógica Principal de la Aplicación ---
